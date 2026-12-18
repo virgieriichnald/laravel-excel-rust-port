@@ -1284,7 +1284,7 @@ Belum dikerjakan:
 - ~~**Anchor drawing `oneCellAnchor`, dan ukuran chart dengan bottom-right cell.**~~ Chart: selesai di §56. Gambar (`oneCellAnchor`) belum diverifikasi ulang terhadap PHP.
 - **Chart `bubble` dan kombinasi.** rust_xlsxwriter tidak menyediakannya.
 - ~~**Event `AfterBatch` terhadap `AfterSheet`** (§49).~~ Selesai di §57.
-- **Tanggal dua digit tahun.** PhpSpreadsheet memakai `DateValue::fromString2` dan `date_parse` bawaan. Perilaku Rust belum diuji terhadap PHP.
+- ~~**Tanggal dua digit tahun.**~~ Selesai sebagian di §59: triplet tanpa nol cocok dengan PHP. Triplet yang mengandung nol masih deviasi.
 - **Verifikasi Excel.** Nilai cache formula dan hyperlink XLS belum dibuka di Excel, hanya di LibreOffice dan PhpSpreadsheet.
 
 Tidak dikerjakan karena keputusan pengguna: impor model dan queue (sudah diputuskan: trait persist sendiri, tanpa antrean, §49), dan PDF (ditunda oleh pengguna).
@@ -1388,3 +1388,26 @@ Verifikasi (`e2e/tests/DrawingExportTest.php` dan probe Rust sementara yang dibu
 Deviasi yang tersisa:
 - Elemen anchor berbeda: `oneCellAnchor` di PHP, `twoCellAnchor editAs="oneCell"` di Rust. Keduanya menampilkan gambar di tempat dan ukuran yang sama. `editAs="oneCell"` berarti gambar ikut pindah dengan sel tetapi tidak mengubah ukurannya, jadi di Excel perilakunya hampir sama dengan `oneCellAnchor`. Belum diuji di Excel.
 - Urutan gambar dalam file. PHP mengikuti urutan pemanggilan (B2, D5, F1). rust_xlsxwriter menyimpan gambar dalam `BTreeMap` berkunci baris, jadi urutannya F1, B2, D5. Readback tetap berisi ketiga gambar dengan geometri yang sama.
+
+## 59. Tanggal dua digit tahun (`d/m/yy`)
+
+PhpSpreadsheet `Shared\Date::stringToExcel` memanggil `date_parse` (timelib) untuk teks seperti `15/01/24`. Tebakan tahun dan urutan bulan-hari ditentukan oleh nilai token, bukan oleh satu format tetap. Sebelum mengimplementasikan, aturannya diturunkan dari tabel diferensial PHP.
+
+Tabel: `tests/fixtures/php_triplet_dates.txt`, berisi 1728 triplet `a/b/c` dengan `a`, `b`, `c` dari nilai `0, 1, 2, 5, 12, 13, 24, 31, 32, 69, 70, 99`. Dibuat dengan `Date::stringToExcel` (PHP 8.3.37, PhpSpreadsheet 5.13.0), dengan tanggal hari ini tetap 2026-12-18. Tes `two_digit_year_triplets_match_phpspreadsheet` memeriksa 1331 triplet tanpa nol dan semuanya cocok.
+
+Aturan (`two_digit_year_parts` di `src/dates.rs`), dengan `yy` = 1932..1999 untuk 32..99 dan 2001..2031 untuk 1..31:
+- `a > 31` dan `c <= 31`: tahun di depan, `yy/mm/dd`.
+- `c > 31`: tahun di belakang. Jika `a > 31` ditolak. Jika `b <= 12` maka `dd=a`, `mm=b`, selain itu `mm=a`, `dd=b`.
+- `b > 12`: tahun di tengah, `mm=a`, `dd=c`.
+- `b == 12`, atau `c >= 12`, atau `a == 31`: tahun di depan, `mm=b`, `dd=c`.
+- Selain itu: tahun di belakang, `mm=b`, `dd=a`.
+- Hasil yang tidak valid (bulan di luar 1..12 atau hari di luar bulan) menjadi `None`, sama dengan PHP.
+
+Kasus yang tidak direproduksi (tetap `None`, sel tetap teks):
+- Triplet yang mengandung `0`. Dari 397 kasus, PHP menghasilkan tanggal untuk 273 kasus (contoh `0/1/0` = bulan 1, hari hari ini, tahun hari ini; `1/1/0` = 1 Desember 2026). Tiap kasus punya aturan pengisian bagian nol sendiri yang belum diturunkan, dan aturan yang dicoba (mengisi dengan hari ini lalu memakai aturan di atas) hanya cocok 303 dari 397. Karena itu kasus ini dibiarkan `None`.
+- Triplet dengan `a > 31` dan `c > 31` sudah cocok (`None`).
+- Tanggal dua digit dengan jam (`15/01/24 10:00`). Aturan tidak diturunkan dan tetap `None`, karena token jam mengubah urutan timelib.
+- Tahun 2 digit tanpa urutan yang jelas di luar tabel (misalnya bagian lebih dari dua digit) tetap sesuai aturan lama.
+
+Verifikasi: tes Rust 173 lulus, clippy 0 warning. Verifikasi dilakukan pada fungsi `stringToExcel` PhpSpreadsheet, bukan pada file XLSX, karena nilai yang dibaca dari XLSX dan sel teks sudah diuji di §25 dan §34.
+

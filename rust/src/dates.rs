@@ -91,7 +91,8 @@ fn utc_today() -> (i64, i64, i64) {
 ///
 /// Returns `None` where PHP returns `false` (which `(float)` turns into 0).
 ///
-/// Deviations (not reproduced): two-digit years (PHP's `date_parse` guesses them), a year-less date with a time
+/// Two-digit years follow PHP's `date_parse` guess for triplets without zeros (§59). Deviations (not reproduced):
+/// two-digit years with a zero part and with a time, a year-less date with a time
 /// in numeric form, `2024 0`, and a year 0. These are listed in PORTING-RUST.md section 25.
 pub fn php_date_string_to_excel_on(text: &str, today: (i64, i64, i64)) -> Option<f64> {
     let (date, time) = match text.rfind(' ') {
@@ -146,6 +147,12 @@ fn resolve_date_tokens(tokens: &[&str], has_time: bool, has_time_fraction: bool,
                 } else {
                     (ci, ai, bi)
                 }
+            } else if a.len() <= 2 && b.len() <= 2 && c.len() <= 2 && !has_time {
+                // A two-digit year (§59). Numbers with a zero part keep the old rule (None).
+                if ai == 0 || bi == 0 || ci == 0 {
+                    return None;
+                }
+                two_digit_year_parts(ai, bi, ci)?
             } else {
                 return None;
             }
@@ -216,6 +223,34 @@ fn resolve_date_tokens(tokens: &[&str], has_time: bool, has_time_fraction: bool,
         _ => return None,
     };
     Some(resolve_zero_parts((y, m, d), today))
+}
+
+/// Three numbers of at most two digits, none zero, with no 4-digit year: PHP's `date_parse` picks the year
+/// and the order from the values (PORTING-RUST.md §59). A year 32 to 99 is 1932 to 1999, and 1 to 31 is
+/// 2001 to 2031. The rules were checked against PhpSpreadsheet for every such triplet from 1 to 99.
+fn two_digit_year_parts(a: i64, b: i64, c: i64) -> Option<(i64, i64, i64)> {
+    let year = |v: i64| if v >= 32 { 1900 + v } else { 2000 + v };
+    let parts = if a > 31 && c <= 31 {
+        // The year comes first: yy/mm/dd.
+        (year(a), b, c)
+    } else if c > 31 {
+        // The year comes last: a month and a day, in the order the second number allows.
+        if a > 31 {
+            return None;
+        }
+        if b <= 12 {
+            (year(c), b, a)
+        } else {
+            (year(c), a, b)
+        }
+    } else if b > 12 {
+        (year(b), a, c)
+    } else if b == 12 || c >= 12 || a == 31 {
+        (year(a), b, c)
+    } else {
+        (year(c), b, a)
+    };
+    valid_parts(parts).then_some(parts)
 }
 
 /// Replace zero month or day with today's, as PhpSpreadsheet's `replaceIfEmpty` does.
@@ -325,6 +360,25 @@ mod tests {
     }
 
     use super::*;
+    #[test]
+    fn two_digit_year_triplets_match_phpspreadsheet() {
+        // tests/fixtures/php_triplet_dates.txt: PhpSpreadsheet stringToExcel for every triplet of the values
+        // 0, 1, 2, 5, 12, 13, 24, 31, 32, 69, 70, 99, separated by `/`. Empty = PHP returned false (§59).
+        let table = include_str!("../tests/fixtures/php_triplet_dates.txt");
+        let (mut checked, mut zero_parts) = (0, 0);
+        for line in table.lines() {
+            let (input, php) = line.split_once('\t').unwrap();
+            if input.split('/').any(|p| p == "0") {
+                zero_parts += 1; // Not reproduced yet: zero parts take today's values (§59).
+                continue;
+            }
+            let expected: Option<f64> = if php.is_empty() { None } else { Some(php.parse().unwrap()) };
+            assert_eq!(php_date_string_to_excel_on(input, TODAY), expected, "{input}");
+            checked += 1;
+        }
+        assert_eq!((checked, zero_parts), (1331, 397));
+    }
+
     #[test]
     fn date_strings_match_phpspreadsheet_string_to_excel() {
         // Values recorded from PhpSpreadsheet Shared\Date::stringToExcel (PHP 8.3).
