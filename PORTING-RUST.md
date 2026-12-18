@@ -1422,7 +1422,7 @@ Hasil:
 
 Deviasi:
 - Rust lebih ketat satu karakter dari PHP di 4086. Record PHP untuk 4086 karakter berukuran 8226 byte, sehingga melampaui batas BIFF8. Rust tidak menirunya.
-- Penyebab pemotongan di 4087 ke atas belum dipastikan. Pemindai record BIFF belum dijalankan.
+- Pemindai record BIFF (`php_hlink_len_4087.xls`): satu record HLINK, panjang 8224 byte, tepat di batas record BIFF8 dan tanpa CONTINUE. Jadi PHP memotong URL agar record tetap valid (52 byte header + data UTF-16 sampai 8224 byte). Pemotongan di 4087 disebabkan batas record itu, bukan kesalahan tulis.
 - Verifikasi di Excel belum dilakukan.
 
 ## 61. Entri SST terpisah untuk warna yang beda kasus
