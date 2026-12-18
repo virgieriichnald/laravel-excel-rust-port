@@ -247,6 +247,13 @@ fn bind_field(field: &str) -> Value {
     if field.is_empty() {
         return Value::Null;
     }
+    // `convertBoolean` (Reader/Csv.php): `true` and `false` in any case are booleans.
+    if field.eq_ignore_ascii_case("true") {
+        return Value::Bool(true);
+    }
+    if field.eq_ignore_ascii_case("false") {
+        return Value::Bool(false);
+    }
     plain_number(field).unwrap_or_else(|| Value::Str(field.to_string()))
 }
 
@@ -298,8 +305,33 @@ pub fn read_csv_with<R: Read>(mut reader: R, opts: CsvOptions) -> csv::Result<Ve
     opts.validate()?;
     let mut bytes = Vec::new();
     reader.read_to_end(&mut bytes)?;
-    let body = bytes.strip_prefix(UTF8_BOM).unwrap_or(&bytes);
-    let delimiter = if opts.auto_detect {
+    // A UTF-16 byte order mark is decoded to UTF-8 first (`guessEncodingBom`).
+    let decoded: Vec<u8>;
+    let body: &[u8] = if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        let units: Vec<u16> = rest.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
+        decoded = String::from_utf16_lossy(&units).into_bytes();
+        &decoded
+    } else if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        let units: Vec<u16> = rest.as_chunks::<2>().0.iter().map(|c| u16::from_be_bytes(*c)).collect();
+        decoded = String::from_utf16_lossy(&units).into_bytes();
+        &decoded
+    } else {
+        bytes.strip_prefix(UTF8_BOM).unwrap_or(&bytes)
+    };
+    // `checkSeparator`: a first line `sep=X` names the delimiter and is not data.
+    let first_end = body.iter().position(|b| *b == b'\n').map_or(body.len(), |i| i + 1);
+    let mut first = &body[..first_end];
+    while let [rest @ .., b'\r' | b'\n'] = first {
+        first = rest;
+    }
+    let (sep_delimiter, body) = if first.len() == 5 && first[..4].eq_ignore_ascii_case(b"sep=") {
+        (Some(first[4]), &body[first_end..])
+    } else {
+        (None, body)
+    };
+    let delimiter = if let Some(d) = sep_delimiter {
+        d
+    } else if opts.auto_detect {
         detect_delimiter(body, opts.enclosure)
     } else {
         opts.delimiter
@@ -310,10 +342,26 @@ pub fn read_csv_with<R: Read>(mut reader: R, opts: CsvOptions) -> csv::Result<Ve
         .delimiter(delimiter)
         .quote(opts.enclosure)
         .from_reader(body);
+    // The csv crate skips blank lines; fgetcsv returns [null] for each, so each one is a row.
     let mut grid = Vec::new();
-    for record in rdr.records() {
-        let record = record?;
+    let mut record = csv::StringRecord::new();
+    let mut before = 0usize; // byte offset where the previous record's terminator ends
+    // The reader's position stops after the `\r` of a CRLF, so a `\n` left there belongs to that record.
+    let end_of_record = |end: usize| if body.get(end) == Some(&b'\n') && end > 0 && body[end - 1] == b'\r' { end + 1 } else { end };
+    while rdr.read_record(&mut record)? {
+        // The record's position includes the blank lines before its content, so the content starts after them.
+        let mut content = record.position().map_or(before, |p| p.byte() as usize);
+        while content < body.len() && matches!(body[content], b'\r' | b'\n') {
+            content += 1;
+        }
+        for _ in 0..body[before.min(content)..content].iter().filter(|b| **b == b'\n').count() {
+            grid.push(vec![Value::Null]);
+        }
         grid.push(record.iter().map(bind_field).collect());
+        before = end_of_record(rdr.position().byte() as usize);
+    }
+    for _ in 0..body[before.min(body.len())..].iter().filter(|b| **b == b'\n').count() {
+        grid.push(vec![Value::Null]);
     }
     Ok(grid)
 }
@@ -465,5 +513,34 @@ mod tests {
         let grid = read_csv(buf.as_slice()).unwrap();
         assert_eq!(grid.len(), 3);
         assert_eq!(grid[1][0], Value::Str("Ann".into()));
+    }
+
+    #[test]
+    fn blank_lines_are_rows_as_fgetcsv_gives_them() {
+        // A blank line between records is a [null] row, so the next record keeps its line number.
+        let grid = read_csv("Name,Qty\nAnn,1\n\nBob,2\n".as_bytes()).unwrap();
+        assert_eq!(grid.len(), 4);
+        assert_eq!(grid[2], vec![Value::Null]);
+        assert_eq!(grid[3][0], Value::Str("Bob".into()));
+        // A CRLF file has no blank rows of its own.
+        assert_eq!(read_csv(b"a,b\r\nc,d\r\n".as_slice()).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn true_and_false_are_booleans_and_sep_line_names_the_delimiter() {
+        assert_eq!(bind_field("TRUE"), Value::Bool(true));
+        assert_eq!(bind_field("false"), Value::Bool(false));
+        let grid = read_csv("sep=;\nName;Qty\nAnn;3\n".as_bytes()).unwrap();
+        assert_eq!(grid, vec![vec![Value::Str("Name".into()), Value::Str("Qty".into())], vec![Value::Str("Ann".into()), Value::Int(3)]]);
+    }
+
+    #[test]
+    fn utf16_byte_order_mark_is_decoded() {
+        let mut bytes = vec![0xFF, 0xFE];
+        for unit in "Name,Qty\nÄnn,3\n".encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        let grid = read_csv(bytes.as_slice()).unwrap();
+        assert_eq!(grid[1], vec![Value::Str("Änn".into()), Value::Int(3)]);
     }
 }

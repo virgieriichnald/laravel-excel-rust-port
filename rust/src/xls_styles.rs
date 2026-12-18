@@ -259,7 +259,9 @@ impl Styles {
     }
 
     fn intern_format(&mut self, code: &str) -> Result<u16, String> {
-        if code.chars().count() > MAX_FORMAT_CHARS {
+        // The record stores UTF-16 units; a format must also fit one record (8224 bytes) with its header.
+        let units = code.encode_utf16().count();
+        if units > MAX_FORMAT_CHARS || units * 2 + 5 > 8224 {
             return Err(format!("a number format is longer than {MAX_FORMAT_CHARS} characters"));
         }
         let position = match self.formats.iter().position(|f| f == code) {
@@ -316,7 +318,7 @@ impl Styles {
                 let (flags, chars) = encode(code);
                 let mut data = Vec::with_capacity(5 + chars.len());
                 data.extend_from_slice(&(FIRST_FORMAT_ID + i as u16).to_le_bytes());
-                data.extend_from_slice(&(code.chars().count() as u16).to_le_bytes());
+                data.extend_from_slice(&(code.encode_utf16().count() as u16).to_le_bytes());
                 data.push(flags);
                 data.extend_from_slice(&chars);
                 data

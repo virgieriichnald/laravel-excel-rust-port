@@ -93,7 +93,7 @@ impl Colours {
             let found = if index >= 0 && (index as usize) < self.palette.len() {
                 Some(last_six(&self.palette[index as usize]))
             } else {
-                default_indexed(index - 7).map(str::to_string)
+                default_indexed(index.saturating_sub(7)).map(str::to_string)
             };
             return found.unwrap_or_else(|| "000000".into());
         }

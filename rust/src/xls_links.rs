@@ -158,6 +158,10 @@ fn url_moniker(d: &[u8], start: usize) -> Option<(String, usize)> {
 /// Applies a link to every cell of its range, within the shared budget of `MAX_RANGE_CELLS`: a range
 /// that would exceed the budget gets the link on its top-left cell only, and does not use the budget.
 fn apply_link(links: &mut Vec<CellLink>, range: Range, url: &str, used: &mut usize) {
+    // A reversed range in a crafted file links nothing, rather than underflowing.
+    if range.rows.1 < range.rows.0 || range.cols.1 < range.cols.0 {
+        return;
+    }
     let count = (range.rows.1 - range.rows.0 + 1) * (range.cols.1 - range.cols.0 + 1);
     let (rows, cols) = if count > 1 && *used + count > MAX_RANGE_CELLS {
         ((range.rows.0, range.rows.0), (range.cols.0, range.cols.0))

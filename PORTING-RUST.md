@@ -1523,3 +1523,33 @@ Deviasi yang disengaja:
 - Lebar dan tinggi yang diberikan keduanya dipakai apa adanya, seperti di XLSX (§41). Di PhpSpreadsheet dengan `resizeProportional` aktif (default), `setWidth(100)` lalu `setHeight(50)` menghasilkan 50×50, karena `setHeight` menghitung ulang lebar. Hasilnya bergantung pada urutan pemanggilan, yang tidak bisa diwakili API Rust. Verifikasi dilakukan dengan `setResizeProportional(false)`.
 - Gambar di kolom atau baris dengan lebar nol menghasilkan error `XlsAnchor`. PhpSpreadsheet tidak memberi anchor (`oneAnchor2twoAnchor` mengembalikan null). Rust tidak punya baris dengan tinggi kustom, jadi tinggi baris selalu 20 piksel.
 - Tidak ada chart, komentar, atau pengaturan halaman di XLS (lihat di atas dan §64).
+
+## 67. Pencarian bug lintas modul (siklus bug hunt)
+
+Enam agent memindai bagian berbeda secara paralel. Agent hanya melapor, tidak mengubah `src/`. Setiap temuan di bawah sudah direproduksi dengan `#[test]` sementara sebelum diperbaiki, lalu tes sementara dihapus.
+
+Yang diperbaiki:
+
+- **CSV impor** (`csv_io.rs`): `true`/`false` menjadi Bool (PHP `convertBoolean`); BOM UTF-16 (FF FE / FE FF) didekode; baris `sep=X` di awal menentukan pemisah dan dilewati; baris kosong menjadi baris `[null]` seperti `fgetcsv`. Posisi `csv::Reader` berhenti setelah `\r` pada CRLF, jadi `\n` yang tertinggal dilewati agar tidak terhitung sebagai baris kosong.
+- **HTML impor** (`html_import.rs`): `colspan`/`rowspan` yang melewati batas Excel dipotong ke 16384 kolom dan 1048576 baris (`saturating_add`), dan sel di luar batas dibuang. Sebelumnya `colspan="99999999999"` mengalokasikan grid padat dan membuat proses abort.
+- **ODS impor** (`ods_import.rs`): sel kosong yang berulang tidak lagi dimaterialisasi di ujung baris; `number-rows-repeated` dibatasi ke 1048576 baris.
+- **ODS ekspor** (`ods_export.rs`): karakter kontrol XML 1.0 (`\x00-\x08`, `\x0B`, `\x0C`, `\x0E-\x1F`) dibuang sebelum di-escape, seperti `Writer/Ods/Content.php`.
+- **Validasi** (`validation.rs`): `integer` menerima Bool(true) dan menolak float di atas 1e15; `numeric` menolak `\x0B`/`\x0C`; `1e400` dianggap numerik; `email` menolak lebih dari 254 byte dan CR/LF; `min`/`max` dengan argumen non-finite ditolak; nama atribut di pesan memakai snake case (`fullName` menjadi "full name").
+- **Tanggal** (`dates.rs`, `from_excel_serial`): waktu dipotong ke detik seperti `H:i:s` PHP (mikrodetik disimpan, seperti Carbon); serial 60 memakai base 1899-12-30 sehingga menjadi 1900-02-28; serial di bawah 1 memakai epoch 1970; nilai non-finite atau di luar rentang mengembalikan `None`. Tes lama yang menyatakan 45292.9999999999 jadi 2024-01-02 diperbaiki menjadi 2024-01-01 23:59:59.
+- **Rich text dan warna** (`rich_text.rs`, `colour.rs`): `<font color>` yang bukan enam digit hex menjadi hitam (`Color::validateColor`), bukan tanpa warna; komponen `rgb()` yang overflow jadi `i64::MAX` seperti `(int)` PHP; indeks warna negatif memakai `saturating_sub` dan tidak panic.
+- **Transliterasi** (`translit.rs`): U+0080..U+009F dibuang, seperti voku `to_ascii`.
+- **XLS ekspor** (`xls_export.rs`, `xls_styles.rs`, `xls_links.rs`): nama sheet di BOUNDSHEET dihitung dalam UTF-16; FORMAT `cch` dihitung dalam UTF-16 dan format yang lebih dari 8224 byte per record ditolak; WINDOW2 sekarang 18 byte seperti `writeWindow2`; HLINK dengan rentang terbalik dilewati, tidak underflow.
+- **Dokumentasi**: `InvalidPageBreak` sekarang menulis batas yang benar, "paling besar 1048576". Pengecekannya memang `> 1048576`.
+
+Deviasi yang disengaja (dicatat, tidak diubah):
+
+- **Panjang judul sheet** dihitung dalam unit UTF-16 (batas 31 unit, seperti Excel), sedangkan PhpSpreadsheet menghitung code point. Untuk karakter di luar BMP hasilnya berbeda.
+- **Judul sheet kosong** menjadi `Worksheet`; PhpSpreadsheet menulis judul kosong apa adanya. Excel tidak menerima nama sheet kosong.
+- **Duplikat judul** diberi akhiran spasi dan angka ("Same 1"), mengikuti PhpSpreadsheet.
+- **`from_excel_serial`** tidak lagi mengembalikan tuple langsung, melainkan `Option`. Tidak ada pemanggil di dalam crate; hanya API publik yang berubah.
+
+Temuan yang tidak dikonfirmasi (belum diverifikasi, tidak diubah):
+
+- Id bentuk gambar XLS (`sheet << 10 | index`) bisa tumpang tindih jika ada lebih dari 1023 gambar per sheet. Belum direproduksi.
+- Nilai `HPAGEBREAK` di atas 65535 ditulis dengan `as u16`. Belum dicek terhadap PhpSpreadsheet.
+- `auto_detect` CSV bisa memilih pemisah yang sama dengan enclosure. Belum dibandingkan dengan PHP.

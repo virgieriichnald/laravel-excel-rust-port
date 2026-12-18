@@ -44,21 +44,28 @@ pub fn to_excel_serial(y: i64, m: i64, d: i64, seconds: i64) -> f64 {
     days as f64 + seconds as f64 / 86400.0
 }
 
-/// Converts an Excel serial number to (year, month, day, seconds since midnight).
-pub fn from_excel_serial(serial: f64) -> (i64, i64, i64, i64) {
+/// Converts an Excel serial number to (year, month, day, seconds since midnight), as
+/// `Shared\Date::excelToDateTimeObject` does: the time is rounded to microseconds, and its whole seconds kept
+/// (PHP's H:i:s shows them truncated). A serial below 1 is counted from 1970-01-01 (PHP's epoch for that
+/// range), and serials 1 to 59 use the 1899-12-31 base, so 60 is 1900-02-28. `None` when the serial is not
+/// finite or too far out for the calendar.
+pub fn from_excel_serial(serial: f64) -> Option<(i64, i64, i64, i64)> {
+    if !serial.is_finite() || serial.abs() > 1e12 {
+        return None;
+    }
     let whole = serial.floor() as i64;
     let frac = serial - serial.floor();
-    // Round the time of day first; a value that rounds up to a full day carries into the date,
-    // as Carbon does in PHP (45292.9999999999 -> 2024-01-02 00:00:00).
-    let total_seconds = (frac * 86400.0).round() as i64;
-    let mut days = whole + total_seconds.div_euclid(86400);
-    let seconds = total_seconds.rem_euclid(86400);
-    // Serials 1..=59 map to real dates one day earlier in the 1899 base; serial 60 is the fake 1900-02-29.
-    if whole < 61 {
-        days += 1;
+    let total_micro = (frac * 86_400.0 * 1_000_000.0).round() as i64;
+    let days = whole + total_micro.div_euclid(86_400_000_000);
+    let seconds = total_micro.rem_euclid(86_400_000_000) / 1_000_000;
+    if serial < 1.0 {
+        let (y, m, d) = civil_from_days(days + days_from_civil(1970, 1, 1));
+        return Some((y, m, d, seconds));
     }
-    let (y, m, d) = civil_from_days(days + epoch_1899_offset());
-    (y, m, d, seconds)
+    // Serials 1..=59 map one day earlier in the 1899 base; from 60 on, the base is 1899-12-30.
+    let base = if whole < 60 { epoch_1899_offset() + 1 } else { epoch_1899_offset() };
+    let (y, m, d) = civil_from_days(days + base);
+    Some((y, m, d, seconds))
 }
 
 /// PhpSpreadsheet `Shared\Date::stringToExcel` (PHP 8.3, UTC clock). See `php_date_string_to_excel_on`.
@@ -662,15 +669,27 @@ mod tests {
     }
 
     #[test]
-    fn time_rounding_carries_into_next_day() {
-        assert_eq!(from_excel_serial(45292.9999999999), (2024, 1, 2, 0));
+    fn sub_second_time_is_truncated_to_seconds_like_php() {
+        // Carbon keeps microseconds: 45292.9999999999 is 23:59:59.999991 on 2024-01-01 (H:i:s = 23:59:59).
+        assert_eq!(from_excel_serial(45292.9999999999), Some((2024, 1, 1, 86399)));
+        assert_eq!(from_excel_serial(45306.4374999), Some((2024, 1, 15, 37799)));
+    }
+
+    #[test]
+    fn serial_bases_match_phpspreadsheet() {
+        assert_eq!(from_excel_serial(60.0), Some((1900, 2, 28, 0)));
+        assert_eq!(from_excel_serial(61.0), Some((1900, 3, 1, 0)));
+        assert_eq!(from_excel_serial(0.5), Some((1970, 1, 1, 43200)));
+        assert_eq!(from_excel_serial(-1.5), Some((1969, 12, 30, 43200)));
+        assert_eq!(from_excel_serial(f64::INFINITY), None);
+        assert_eq!(from_excel_serial(1e300), None);
     }
 
     #[test]
     fn roundtrip() {
         for &(y, m, d) in &[(1900, 1, 1), (1900, 3, 1), (1999, 12, 31), (2024, 2, 29), (2100, 6, 15)] {
             let s = to_excel_serial(y, m, d, 3600);
-            let (yy, mm, dd, ss) = from_excel_serial(s);
+            let (yy, mm, dd, ss) = from_excel_serial(s).unwrap();
             assert_eq!((yy, mm, dd, ss), (y, m, d, 3600), "serial {}", s);
         }
     }

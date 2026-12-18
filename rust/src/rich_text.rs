@@ -338,7 +338,8 @@ fn rgb_to_colour(text: &str) -> String {
         if c.is_ascii_digit() {
             digits.push(c);
         } else if !digits.is_empty() {
-            let value: u64 = digits.parse().unwrap_or(0);
+            // PHP's (int) cast saturates at PHP_INT_MAX for a number that does not fit.
+            let value: i64 = digits.parse().unwrap_or(i64::MAX);
             out.push_str(&format!("{:02x}", value));
             digits.clear();
         }
@@ -371,7 +372,10 @@ impl Builder {
         if php_trim(&self.string_data).is_empty() {
             return; // not flushed: the spaces join the next run
         }
-        let colour_text = truthy(&self.font.color).filter(|c| c.len() == 6 && c.bytes().all(|b| b.is_ascii_hexdigit())).map(str::to_string);
+        // `Color::validateColor` (PHP): a colour that is not six hex digits becomes black, not no colour.
+        let colour_text = truthy(&self.font.color).map(|c| {
+            if c.len() == 6 && c.bytes().all(|b| b.is_ascii_hexdigit()) { c.to_string() } else { "000000".to_string() }
+        });
         // PHP: Color('ff' . $color). Only six-digit colours are representable here.
         let color = colour_text.as_deref().and_then(|c| u32::from_str_radix(c, 16).ok());
         // Font::setSize: the (float) cast, and any value that is not above 0 becomes 10.

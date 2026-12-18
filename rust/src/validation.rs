@@ -47,7 +47,7 @@ pub fn validate(rules: &[(String, String)], row: &BTreeMap<String, Value>) -> Re
     for (attribute, spec) in rules {
         let value = row.get(attribute).cloned().unwrap_or(Value::Null);
         let parts: Vec<&str> = spec.split('|').map(str::trim).filter(|p| !p.is_empty()).collect();
-        let name = attribute.replace('_', " ");
+        let name = snake_attribute(attribute).replace('_', " ");
         let required = parts.contains(&"required");
 
         if is_blank(&value) {
@@ -110,7 +110,7 @@ fn check(rule: &str, arg: Option<&str>, value: &Value, name: &str, numeric_rule:
             }
         }
         "min" | "max" => {
-            let Some(limit) = arg.and_then(|a| a.trim().parse::<f64>().ok()) else {
+            let Some(limit) = arg.and_then(|a| a.trim().parse::<f64>().ok()).filter(|l| l.is_finite()) else {
                 return Some(format!("Validation rule {} requires a numeric parameter.", rule));
             };
             // Numeric comparison only when the value is declared numeric; otherwise size is the length.
@@ -195,7 +195,9 @@ fn alpha_message(rule: &str) -> String {
 fn is_integer(value: &Value) -> bool {
     match value {
         Value::Int(_) => true,
-        Value::Float(f) => f.fract() == 0.0 && f.is_finite(),
+        // filter_var(true) is "1", which passes; a float from 1e15 up is written with an exponent, which fails.
+        Value::Bool(b) => *b,
+        Value::Float(f) => f.fract() == 0.0 && f.is_finite() && f.abs() < 1e15,
         Value::Str(s) => {
             let digits = s.strip_prefix(['+', '-']).unwrap_or(s);
             !digits.is_empty()
@@ -210,6 +212,10 @@ fn is_integer(value: &Value) -> bool {
 /// Approximation of Laravel's default email rule: a dot-atom local part from RFC atext,
 /// and a domain of hyphen-allowed labels separated by single dots, with at least one dot.
 fn is_email(text: &str) -> bool {
+    // Laravel's email rule: at most 254 bytes, and no line break.
+    if text.len() > 254 || text.contains(['\r', '\n']) {
+        return false;
+    }
     // Approximates Laravel's default `email` rule (egulias/email-validator, RFC mode), checked
     // against Illuminate\Validation\Validator outcomes (see the golden test below).
     let Some(at) = text.rfind('@') else {
@@ -295,9 +301,23 @@ fn parse_number(value: &Value) -> Option<f64> {
     match value {
         Value::Int(i) => Some(*i as f64),
         Value::Float(f) => Some(*f),
+        // PHP's is_numeric (Laravel's isNumeric) refuses a vertical tab or form feed around the number.
+        Value::Str(s) if s.contains(['\u{0b}', '\u{0c}']) => None,
         Value::Str(s) => php_numeric_str(s),
         _ => None,
     }
+}
+
+/// Laravel's `Str::snake` on an attribute name: an uppercase letter starts a new word, as in `fullName`.
+fn snake_attribute(attribute: &str) -> String {
+    let mut out = String::new();
+    for (i, c) in attribute.chars().enumerate() {
+        if c.is_uppercase() && i > 0 {
+            out.push('_');
+        }
+        out.extend(c.to_lowercase());
+    }
+    out
 }
 
 /// PHP `is_numeric` for strings: optional PHP whitespace, sign, decimal digits with an optional
@@ -342,7 +362,8 @@ fn php_numeric_str(s: &str) -> Option<f64> {
     if i != b.len() {
         return None;
     }
-    t.parse::<f64>().ok().filter(|f| f.is_finite())
+    // is_numeric accepts "1e400" (it overflows to INF); only the digit rules above decide.
+    t.parse::<f64>().ok()
 }
 
 #[cfg(test)]

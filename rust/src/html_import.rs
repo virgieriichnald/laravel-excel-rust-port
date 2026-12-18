@@ -282,16 +282,17 @@ impl Walker {
         }
         self.children(el);
         self.flush(&el.attrs);
+        // A span past the last Excel row or column stops there; an overflowing span is not a panic.
         let mut col_to = self.col;
         if let Some(n) = el.attr("colspan").and_then(leading_int) {
             if n > 1 {
-                col_to = self.col + n - 1;
+                col_to = self.col.saturating_add(n - 1).min(crate::column_ref::MAX_COLUMN);
             }
         }
         let mut row_to = self.row;
         if let Some(n) = el.attr("rowspan").and_then(leading_int) {
             if n > 1 {
-                row_to = self.row + n - 1;
+                row_to = self.row.saturating_add(n - 1).min(MAX_ROW);
             }
         }
         if self.row != row_to {
@@ -326,6 +327,9 @@ fn collapse_whitespace(s: &str) -> String {
 }
 
 /// The leading integer of an attribute, as PHP's `(int)` cast reads it (`"3\""` is 3).
+/// The last row of an Excel sheet (XFD1048576).
+const MAX_ROW: usize = 1_048_576;
+
 fn leading_int(s: &str) -> Option<usize> {
     let digits: String = s.trim_start().chars().take_while(|c| c.is_ascii_digit()).collect();
     digits.parse().ok()
@@ -346,7 +350,11 @@ pub fn read_html_cells(html: &str) -> BTreeMap<(usize, usize), HtmlCell> {
 /// A cell with `data-type="b"` holding `TRUE` or `FALSE` (or `1`/`0`) is a boolean, as in
 /// PhpSpreadsheet's `convertBoolean`; other cells are text.
 pub fn read_html_grid(html: &str) -> Vec<Vec<Value>> {
-    let cells = read_html_cells(html);
+    // Cells past the Excel grid are dropped: the grid is dense, so one far cell would allocate every row before it.
+    let cells: BTreeMap<(usize, usize), _> = read_html_cells(html)
+        .into_iter()
+        .filter(|((r, c), _)| (1..=MAX_ROW).contains(r) && (1..=crate::column_ref::MAX_COLUMN).contains(c))
+        .collect();
     let max_row = cells.keys().map(|k| k.0).max().unwrap_or(0);
     let max_col = cells.keys().map(|k| k.1).max().unwrap_or(0);
     let mut grid = vec![vec![Value::Null; max_col]; max_row];
@@ -415,4 +423,14 @@ mod tests {
         let grid = read_html_grid("<html><head><title>T</title><style>td{color:red}</style></head><body><span class=\"comment\">note</span><h2>H</h2></body></html>");
         assert_eq!(grid, vec![vec![s("H")]]);
     }
+
+    #[test]
+    fn a_span_past_the_excel_grid_is_clamped_not_allocated() {
+        // One huge colspan used to allocate a dense grid with ~1e11 columns and abort the process.
+        let grid = read_html_grid(r#"<table><tr><td colspan="99999999999">a</td><td>b</td></tr></table>"#);
+        assert_eq!(grid.len(), 1);
+        assert!(grid[0].len() <= crate::column_ref::MAX_COLUMN);
+        assert_eq!(grid[0][0], Value::Str("a".into()));
+    }
+
 }

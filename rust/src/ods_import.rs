@@ -73,6 +73,8 @@ pub fn read_content(xml: &str) -> Result<Sheets, OdsReadError> {
     let mut sheets: Sheets = Vec::new();
     let mut table: Option<(String, Vec<Vec<Value>>)> = None;
     let mut row: Option<Vec<Value>> = None;
+    // Empty cells seen since the last value: they are written only once a value follows them in the row.
+    let mut pending_nulls = 0usize;
     let mut row_repeat = 1usize;
     let mut cell: Option<RawCell> = None;
     let mut cell_repeat = 1usize;
@@ -93,13 +95,12 @@ pub fn read_content(xml: &str) -> Result<Sheets, OdsReadError> {
                 }
                 "table:table-row" => {
                     row = Some(Vec::new());
+                    pending_nulls = 0;
                     row_repeat = repeat(&e, "table:number-rows-repeated");
                     if self_closing {
                         // An empty row has no cells and no end tag.
                         if let (Some(r), Some((_, grid))) = (row.take(), table.as_mut()) {
-                            for _ in 0..row_repeat {
-                                grid.push(r.clone());
-                            }
+                            push_rows(grid, &r, row_repeat);
                         }
                         row_repeat = 1;
                     }
@@ -116,7 +117,7 @@ pub fn read_content(xml: &str) -> Result<Sheets, OdsReadError> {
                         ..RawCell::default()
                     });
                     if self_closing {
-                        push_cell(&mut row, cell.take(), cell_repeat);
+                        push_cell(&mut row, &mut pending_nulls, cell.take(), cell_repeat);
                     }
                 }
                 "text:p" => {
@@ -157,14 +158,12 @@ pub fn read_content(xml: &str) -> Result<Sheets, OdsReadError> {
             }
             Event::End(e) => match e.name().as_ref() {
                 "table:table-cell" | "table:covered-table-cell" => {
-                    push_cell(&mut row, cell.take(), cell_repeat);
+                    push_cell(&mut row, &mut pending_nulls, cell.take(), cell_repeat);
                 }
                 "table:table-row" => {
                     if let Some(r) = row.take() {
                         if let Some((_, grid)) = table.as_mut() {
-                            for _ in 0..row_repeat {
-                                grid.push(r.clone());
-                            }
+                            push_rows(grid, &r, row_repeat);
                         }
                     }
                     row_repeat = 1;
@@ -193,15 +192,34 @@ fn resolve_ref(r: &quick_xml::events::BytesRef) -> String {
     unescape(&raw).map(|s| s.into_owned()).unwrap_or(raw)
 }
 
-fn push_cell(row: &mut Option<Vec<Value>>, cell: Option<RawCell>, repeat: usize) {
+/// Largest sheet the reader keeps: the Excel grid. Repeats past it are ignored, not materialised.
+const MAX_ROWS: usize = 1_048_576;
+
+/// Appends `repeat` copies of a finished row, up to the Excel row limit.
+fn push_rows(grid: &mut Vec<Vec<Value>>, row: &[Value], repeat: usize) {
+    let room = MAX_ROWS.saturating_sub(grid.len());
+    for _ in 0..repeat.min(room) {
+        grid.push(row.to_vec());
+    }
+}
+
+/// Appends a cell `repeat` times. An empty cell is only counted in `pending_nulls`: it is written when a
+/// value follows it in the row, so a long run of empty cells at the end of a row is never allocated.
+fn push_cell(row: &mut Option<Vec<Value>>, pending_nulls: &mut usize, cell: Option<RawCell>, repeat: usize) {
     let Some(row) = row.as_mut() else { return };
     let value = match cell {
         Some(c) => cell_value(&c),
         None => Value::Null,
     };
-    for _ in 0..repeat {
-        row.push(value.clone());
+    let room = crate::column_ref::MAX_COLUMN.saturating_sub(row.len() + *pending_nulls);
+    if matches!(value, Value::Null) {
+        *pending_nulls = pending_nulls.saturating_add(repeat.min(room));
+        return;
     }
+    row.extend(std::iter::repeat_n(Value::Null, (*pending_nulls).min(crate::column_ref::MAX_COLUMN)));
+    *pending_nulls = 0;
+    let room = crate::column_ref::MAX_COLUMN.saturating_sub(row.len());
+    row.extend(std::iter::repeat_n(value, repeat.min(room)));
 }
 
 /// The value of a finished cell, as described in the module comment.
@@ -655,4 +673,12 @@ mod tests {
             vec![Value::Str("a  b\nline".into()), Value::Null, Value::Str("=SUM(A1:A2)".into()), Value::Str("007".into())],
         ]);
     }
+
+    #[test]
+    fn empty_cells_at_the_end_of_a_row_are_not_materialised() {
+        let xml = r#"<office:document-content xmlns:office="o" xmlns:table="t" xmlns:text="x"><office:body><office:spreadsheet><table:table table:name="S"><table:table-row><table:table-cell office:value-type="string"><text:p>a</text:p></table:table-cell><table:table-cell table:number-columns-repeated="1000000000"/></table:table-row></table:table></office:spreadsheet></office:body></office:document-content>"#;
+        let sheets = read_content(xml).unwrap();
+        assert_eq!(sheets[0].1, vec![vec![Value::Str("a".into())]]);
+    }
+
 }

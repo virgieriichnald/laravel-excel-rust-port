@@ -155,7 +155,8 @@ pub fn sheet_names(titles: &[String]) -> Vec<String> {
         let mut k = 0;
         while used.iter().any(|u| u.eq_ignore_ascii_case(&name)) {
             k += 1;
-            let suffix = k.to_string();
+            // PhpSpreadsheet adds " 1", " 2", ... with a space (Worksheet::getTitle / Spreadsheet::createSheet).
+            let suffix = format!(" {k}");
             name = format!("{}{}", truncate_units(&base, 31 - suffix.len()), suffix);
         }
         used.push(name.clone());
@@ -187,7 +188,7 @@ fn valid_column(col: usize) -> bool {
 }
 
 /// Writes one or more fully specified sheets into an XLSX file and returns its bytes.
-/// Empty or duplicate titles fall back to `Worksheet`, `Worksheet1`, ... as PhpSpreadsheet does.
+/// Empty titles fall back to `Worksheet`; duplicates get a space and a number, `Same 1`, `Same 2`, as PhpSpreadsheet does.
 fn chart_type(kind: crate::chart::ChartKind) -> ChartType {
     use crate::chart::ChartKind;
     match kind {
@@ -1376,7 +1377,7 @@ mod tests {
         ]);
         assert_eq!(names[0], "abcde");
         assert_eq!(names[1], "X");
-        assert_eq!(names[2], "x1");
+        assert_eq!(names[2], "x 1");
         assert_eq!(names[3], "Worksheet");
         assert_eq!(names[4].chars().count(), 31);
     }
@@ -1389,7 +1390,7 @@ mod tests {
         let sheets = read_xlsx_sheets(&bytes).unwrap();
         assert_eq!(sheets.len(), 2);
         assert_eq!(sheets[0].0, "Same");
-        assert_eq!(sheets[1].0, "Same1");
+        assert_eq!(sheets[1].0, "Same 1");
         assert_eq!(sheets[1].1[0][0], Value::Str("b".into()));
     }
 

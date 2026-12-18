@@ -330,7 +330,9 @@ fn cell(value: &Value) -> String {
             Some(_) => format!("<table:table-cell table:formula=\"{}\"/>", escape(&convert_formula(s))),
             None => {
                 // A line break inside a cell is `text:line-break` in ODF; PhpSpreadsheet writes the newline as text.
-                format!("<table:table-cell office:value-type=\"string\"><text:p>{}</text:p></table:table-cell>", escape(s))
+                // XML 1.0 cannot hold the control characters; PhpSpreadsheet's Content.php drops them the same way.
+                let text: String = s.chars().filter(|c| !is_xml_invalid_control(*c)).collect();
+                format!("<table:table-cell office:value-type=\"string\"><text:p>{}</text:p></table:table-cell>", escape(&text))
             }
         },
     }
@@ -382,6 +384,11 @@ pub fn write_ods(sheets: &[(String, Vec<Vec<Value>>)]) -> Result<Vec<u8>, zip::r
         zip.write_all(body.as_bytes()).map_err(zip::result::ZipError::Io)?;
     }
     Ok(zip.finish()?.into_inner())
+}
+
+/// The C0 control characters XML 1.0 forbids (tab, line feed and carriage return are allowed).
+fn is_xml_invalid_control(c: char) -> bool {
+    matches!(c, '\u{00}'..='\u{08}' | '\u{0B}' | '\u{0C}' | '\u{0E}'..='\u{1F}')
 }
 
 #[cfg(test)]

@@ -5392,5 +5392,9 @@ pub static TABLE: &[(char, &str)] = &[
 
 /// Transliteration of one non-ASCII character, if the table has one.
 pub fn transliterate(c: char) -> Option<&'static str> {
+    // voku's to_ascii drops C1 control characters (U+0080..U+009F) rather than mapping them.
+    if ('\u{80}'..='\u{9F}').contains(&c) {
+        return None;
+    }
     TABLE.binary_search_by(|(k, _)| k.cmp(&c)).ok().map(|i| TABLE[i].1)
 }

@@ -49,7 +49,7 @@ pub enum ExportError {
     Xls(String),
     /// A print area that is not `A1:B2` (one range, two cell references, no `$`, ordered).
     InvalidPrintArea(String),
-    /// A `WithPageBreaks` row that Excel cannot hold (must be below 1048576).
+    /// A `WithPageBreaks` row that Excel cannot hold (must be at most 1048576, the last row).
     InvalidPageBreak(usize),
     /// The ODS package could not be written (zip error).
     Ods(String),
@@ -229,7 +229,10 @@ pub fn build_sheet(export: &dyn Export) -> Result<SheetParts, ExportError> {
     let columns = export.columns();
     // Validate the start cell first, so the link positions below are known.
     let (start_row, start_col) = export.start_cell();
-    if start_row == 0 || start_col == 0 {
+    // The sheet ends at XFD1048576; a start cell or a row that runs past it is an error, not a wrap.
+    const MAX_ROW: usize = 1_048_576;
+    const MAX_COL: usize = 16_384;
+    if start_row == 0 || start_col == 0 || start_row > MAX_ROW || start_col > MAX_COL {
         return Err(ExportError::InvalidStartCell(start_row, start_col));
     }
 
@@ -300,6 +303,10 @@ pub fn build_sheet(export: &dyn Export) -> Result<SheetParts, ExportError> {
     }
 
     // Apply WithCustomStartCell: pad with empty rows above and empty cells on the left.
+    let widest = body.iter().map(Vec::len).max().unwrap_or(0);
+    if start_col - 1 + widest > MAX_COL || start_row - 1 + body.len() > MAX_ROW {
+        return Err(ExportError::InvalidStartCell(start_row, start_col));
+    }
     let mut grid: Vec<Vec<Value>> = vec![Vec::new(); start_row.saturating_sub(1)];
     for row in body {
         let mut padded = vec![Value::Null; start_col.saturating_sub(1)];

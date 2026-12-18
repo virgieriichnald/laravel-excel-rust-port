@@ -507,7 +507,7 @@ fn window2(frozen: bool) -> Vec<u8> {
     data.extend_from_slice(&0u16.to_le_bytes()); // top row
     data.extend_from_slice(&0u16.to_le_bytes()); // left column
     data.extend_from_slice(&0x0000_0040u32.to_le_bytes()); // header colour
-    data.extend_from_slice(&[0; 6]); // zoom scales and reserved
+    data.extend_from_slice(&[0; 10]); // zoom scales (0 = 100%) and reserved: 18 bytes, as writeWindow2
     data
 }
 
@@ -535,7 +535,8 @@ fn boundsheet(position: u32, name: &str) -> Vec<u8> {
 pub(crate) fn short_string(text: &str) -> Vec<u8> {
     let (flags, chars) = encode(text);
     let mut out = Vec::with_capacity(2 + chars.len());
-    out.push(text.chars().count().min(255) as u8);
+    // The length counts UTF-16 code units, as BIFF does (an emoji is two).
+    out.push(text.encode_utf16().count().min(255) as u8);
     out.push(flags);
     out.extend_from_slice(&chars);
     out
