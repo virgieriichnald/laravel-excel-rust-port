@@ -1,0 +1,659 @@
+use crate::style::{CellStyle, StyleRange};
+use crate::value::Value;
+use calamine::{open_workbook_from_rs, Data, Reader, Xlsx};
+use crate::rich_text::RichRun;
+use rust_xlsxwriter::{Color, Format, FormatScript, FormatUnderline, Note, ProtectionOptions, Workbook, XlsxError};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap};
+use std::io::Cursor;
+
+/// Errors from XLSX reading or writing.
+#[derive(Debug)]
+pub enum XlsxIoError {
+    Write(XlsxError),
+    Read(String),
+}
+
+impl From<XlsxError> for XlsxIoError {
+    fn from(e: XlsxError) -> Self {
+        XlsxIoError::Write(e)
+    }
+}
+
+/// Everything needed to write one sheet. Column numbers are 1-based (A = 1), as in the PHP concerns.
+#[derive(Debug, Clone, Default)]
+pub struct SheetSpec {
+    pub title: String,
+    /// `grid[0]` is worksheet row 1; `Value::Null` cells are left empty.
+    pub grid: Vec<Vec<Value>>,
+    /// `WithColumnFormatting`: number format per column, applied to numeric cells.
+    pub column_formats: Vec<(usize, String)>,
+    /// `WithColumnWidths`: width per column.
+    pub column_widths: Vec<(usize, f64)>,
+    /// `WithFreezePane`: 1-based (row, column) of the top-left cell of the scrolling region.
+    pub freeze: Option<(usize, usize)>,
+    /// `WithStyles`: cell, range or row styles, applied in order.
+    pub styles: Vec<(StyleRange, CellStyle)>,
+    /// `WithSheetProtection`: `Some(password)` protects; `Some(None)` protects without a password.
+    pub protection: Option<Option<String>>,
+    /// `WithPageBreaks`: rows (1-based) that get a page break.
+    pub page_breaks: Vec<usize>,
+    /// `WithPrintArea`: (first row, first col, last row, last col), 1-based.
+    pub print_area: Option<(usize, usize, usize, usize)>,
+    /// `Hyperlink` columns: a link on each cell, written after the values (text = the cell's value).
+    pub links: Vec<CellLink>,
+    /// `RichText` columns: formatted runs for a cell, written over its plain value.
+    pub rich: Vec<CellRich>,
+    /// `Commentable` columns: a note on each cell.
+    pub comments: Vec<CellComment>,
+}
+
+/// A cell note (1-based row and column). The author defaults to `Author`, as in PhpSpreadsheet.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CellComment {
+    pub row: usize,
+    pub col: usize,
+    pub text: String,
+    pub author: Option<String>,
+}
+
+/// Rich text runs for one cell (1-based row and column).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CellRich {
+    pub row: usize,
+    pub col: usize,
+    pub runs: Vec<RichRun>,
+}
+
+/// The cell format of one rich text run (PhpSpreadsheet `Font` of a `Run`).
+fn run_format(run: &RichRun) -> Format {
+    let mut f = Format::new();
+    if run.bold {
+        f = f.set_bold();
+    }
+    if run.italic {
+        f = f.set_italic();
+    }
+    if run.underline {
+        f = f.set_underline(FormatUnderline::Single);
+    }
+    if run.strikethrough {
+        f = f.set_font_strikethrough();
+    }
+    if run.superscript {
+        f = f.set_font_script(FormatScript::Superscript);
+    }
+    if run.subscript {
+        f = f.set_font_script(FormatScript::Subscript);
+    }
+    // PhpSpreadsheet writes an explicit run font for every run (colour, size and name), defaults
+    // included, and reads a run without one as plain text. Write the defaults too, so both match.
+    f = f.set_font_color(Color::RGB(run.color.unwrap_or(0x000000)));
+    f = f.set_font_size(run.size.unwrap_or(11.0));
+    f = f.set_font_name(run.name.as_deref().unwrap_or("Calibri"));
+    f
+}
+
+/// A hyperlink on one cell (1-based row and column, as in `StyleRange`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CellLink {
+    pub row: usize,
+    pub col: usize,
+    pub url: String,
+    pub tooltip: String,
+}
+
+/// Links by `(row, col)` (1-based) to `(url, tooltip)`, for import.
+pub type LinkMap = HashMap<(usize, usize), (String, String)>;
+
+/// `CellLink`s as a `LinkMap`.
+pub fn link_map(links: &[CellLink]) -> LinkMap {
+    links
+        .iter()
+        .map(|l| ((l.row, l.col), (l.url.clone(), l.tooltip.clone())))
+        .collect()
+}
+
+/// Mirrors `Sheet::open` title cleaning: strip `*:/\?[]`, cut to 31 UTF-16 units,
+/// and strip leading/trailing apostrophes (the writer rejects them; PHP does not, see PORTING-RUST.md).
+pub fn clean_sheet_title(title: &str) -> String {
+    let stripped: String = title.chars().filter(|c| !"*:/\\?[]".contains(*c)).collect();
+    truncate_units(&stripped, 31).trim_matches('\'').to_string()
+}
+
+/// Longest prefix of `s` whose UTF-16 length is at most `max_units`.
+fn truncate_units(s: &str, max_units: usize) -> String {
+    let mut out = String::new();
+    let mut units = 0usize;
+    for c in s.chars() {
+        let u = c.len_utf16();
+        if units + u > max_units {
+            break;
+        }
+        units += u;
+        out.push(c);
+    }
+    out
+}
+
+/// Excel's column limit (XFD). 1-based.
+const MAX_COLUMN: usize = 16_384;
+
+fn valid_column(col: usize) -> bool {
+    (1..=MAX_COLUMN).contains(&col)
+}
+
+/// Writes one or more fully specified sheets into an XLSX file and returns its bytes.
+/// Empty or duplicate titles fall back to `Worksheet`, `Worksheet1`, ... as PhpSpreadsheet does.
+pub fn write_sheet_specs(specs: &[SheetSpec]) -> Result<Vec<u8>, XlsxIoError> {
+    let mut workbook = Workbook::new();
+    let mut used: Vec<String> = Vec::new();
+
+    for spec in specs {
+        let sheet = workbook.add_worksheet();
+
+        let mut base = clean_sheet_title(&spec.title);
+        if base.is_empty() {
+            base = "Worksheet".to_string();
+        }
+        // Sheet names are unique case-insensitively. On a clash, cut the base so that
+        // base + suffix still fits in 31 UTF-16 units, then try the next suffix.
+        let mut name = base.clone();
+        let mut k = 0;
+        while used.iter().any(|u| u.eq_ignore_ascii_case(&name)) {
+            k += 1;
+            let suffix = k.to_string();
+            name = format!("{}{}", truncate_units(&base, 31 - suffix.len()), suffix);
+        }
+        used.push(name.clone());
+        sheet.set_name(&name)?;
+
+        // Column numbers outside Excel's grid (1..=16384) are ignored, so they cannot wrap
+        // onto column A. A width that is not positive is ignored: a zero width would hide the column.
+        for (col, width) in &spec.column_widths {
+            if valid_column(*col) && width.is_finite() && *width > 0.0 {
+                sheet.set_column_width((*col - 1) as u16, *width)?;
+            }
+        }
+
+        // One number format per column, indexed by column (0-based). A later entry for the same
+        // column replaces an earlier one, as in PHP where the last formatColumn call wins.
+        let mut column_code: Vec<Option<String>> = vec![None; MAX_COLUMN];
+        for (col, code) in &spec.column_formats {
+            if valid_column(*col) {
+                column_code[*col - 1] = Some(code.clone());
+            }
+        }
+
+        // PHP formatColumn styles B1:B{highestRow}, empty cells included. Styling every
+        // empty cell of a whole-sheet range (A:XFD) would write hundreds of millions of blank
+        // cells, so empty cells are styled only up to the widest data row (deviation, see PORTING-RUST.md).
+        let highest_row = spec.grid.len();
+        let data_width = spec.grid.iter().map(|r| r.len()).max().unwrap_or(0);
+        // Last used column of a 1-based row (0 when empty), for whole-row styles.
+        let row_last_col = |row: usize| -> usize {
+            spec.grid.get(row.wrapping_sub(1)).map_or(0, |cells| {
+                cells.iter().rposition(|v| *v != Value::Null).map_or(0, |i| i + 1)
+            })
+        };
+        // WithStyles, merged per cell in declaration order (PhpSpreadsheet applyFromArray).
+        let mut cell_styles: BTreeMap<(usize, usize), CellStyle> = BTreeMap::new();
+        for (range, style) in &spec.styles {
+            let bounds = range.bounds(row_last_col);
+            for (r, c) in range.cells(highest_row, data_width, row_last_col) {
+                cell_styles.entry((r, c)).or_default().merge(&style.for_cell(bounds, r, c));
+            }
+        }
+
+        // The format of one cell (0-based): the column's number format, with the cell's style on top,
+        // because a style attribute overrides the column format where both apply.
+        // The column formats are built once; only styled cells build their own format.
+        let column_format: Vec<Option<Format>> = column_code
+            .iter()
+            .map(|code| code.as_ref().map(|c| Format::new().set_num_format(c.as_str())))
+            .collect();
+        let format_at = |row0: u32, col0: u16| -> Option<Cow<'_, Format>> {
+            let base = column_format.get(col0 as usize).and_then(|f| f.as_ref());
+            match cell_styles.get(&(row0 as usize + 1, col0 as usize + 1)) {
+                None => base.map(Cow::Borrowed),
+                Some(st) => Some(Cow::Owned(st.apply(base.cloned().unwrap_or_else(Format::new)))),
+            }
+        };
+
+        for (col_idx, code) in column_code.iter().enumerate().take(data_width) {
+            if code.is_some() {
+                for (r, row) in spec.grid.iter().enumerate().take(highest_row) {
+                    let has_value = row.get(col_idx).is_some_and(|v| *v != Value::Null);
+                    if !has_value {
+                        if let Some(f) = format_at(r as u32, col_idx as u16) {
+                            sheet.write_blank(r as u32, col_idx as u16, f.as_ref())?;
+                        }
+                    }
+                }
+            }
+        }
+        // Styled cells without a value, including explicit ranges beyond the data.
+        for &(r1, c1) in cell_styles.keys() {
+            let (r0, c0) = (r1 - 1, c1 - 1);
+            let has_value = spec
+                .grid
+                .get(r0)
+                .and_then(|row| row.get(c0))
+                .is_some_and(|v| *v != Value::Null);
+            if !has_value {
+                if let Some(f) = format_at(r0 as u32, c0 as u16) {
+                    sheet.write_blank(r0 as u32, c0 as u16, f.as_ref())?;
+                }
+            }
+        }
+
+        for (r, row) in spec.grid.iter().enumerate() {
+            for (c, v) in row.iter().enumerate() {
+                let (r, col) = (r as u32, c as u16);
+                let owned = format_at(r, col);
+                let fmt = owned.as_deref();
+                match v {
+                    Value::Null => {}
+                    Value::Bool(b) => match fmt {
+                        Some(f) => {
+                            sheet.write_boolean_with_format(r, col, *b, f)?;
+                        }
+                        None => {
+                            sheet.write_boolean(r, col, *b)?;
+                        }
+                    },
+                    Value::Int(i) => match fmt {
+                        Some(f) => {
+                            sheet.write_number_with_format(r, col, *i as f64, f)?;
+                        }
+                        None => {
+                            sheet.write_number(r, col, *i as f64)?;
+                        }
+                    },
+                    Value::Float(x) => match fmt {
+                        Some(f) => {
+                            sheet.write_number_with_format(r, col, *x, f)?;
+                        }
+                        None => {
+                            sheet.write_number(r, col, *x)?;
+                        }
+                    },
+                    Value::Str(s) => {
+                        if !s.is_empty() {
+                            match fmt {
+                                Some(f) => {
+                                    sheet.write_string_with_format(r, col, s, f)?;
+                                }
+                                None => {
+                                    sheet.write_string(r, col, s)?;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Rich text: runs written over the cell's plain value. A cell without runs keeps its value.
+        for rich in &spec.rich {
+            if rich.runs.is_empty() || rich.row == 0 || rich.col == 0 || rich.row > 1_048_576 || !valid_column(rich.col) {
+                continue;
+            }
+            let formats: Vec<Format> = rich.runs.iter().map(run_format).collect();
+            let parts: Vec<(&Format, &str)> = formats.iter().zip(&rich.runs).map(|(f, r)| (f, r.text.as_str())).collect();
+            // The cell's own style (column format, WithStyles) stays on the cell, as in PhpSpreadsheet.
+            let (r0, c0) = ((rich.row - 1) as u32, (rich.col - 1) as u16);
+            let cell_format = format_at(r0, c0).map(|f| f.into_owned()).unwrap_or_else(Format::new);
+            sheet.write_rich_string_with_format(r0, c0, &parts, &cell_format)?;
+        }
+
+        // Comments: notes on the cells of commentable columns.
+        for comment in &spec.comments {
+            if comment.text.is_empty() || comment.row == 0 || comment.col == 0 || comment.row > 1_048_576 || !valid_column(comment.col) {
+                continue;
+            }
+            // PHP stores the author apart from the text; Excel (and rust_xlsxwriter by default) prefixes it.
+            let note = Note::new(comment.text.as_str())
+                .add_author_prefix(false)
+                .set_author(comment.author.as_deref().unwrap_or("Author"));
+            sheet.insert_note((comment.row - 1) as u32, (comment.col - 1) as u16, &note)?;
+        }
+
+        // Hyperlinks: an empty URL writes no link (PhpSpreadsheet does the same). A link on an empty cell
+        // is not written either: XlsxWriter uses the URL as the text when the text is empty, which would
+        // show a value PHP leaves empty (PORTING-RUST.md section 27).
+        for link in &spec.links {
+            if link.url.is_empty() || link.row == 0 || link.col == 0 || link.row > 1_048_576 || !valid_column(link.col) {
+                continue;
+            }
+            let (r0, c0) = ((link.row - 1) as u32, (link.col - 1) as u16);
+            let text = spec
+                .grid
+                .get(link.row - 1)
+                .and_then(|row| row.get(link.col - 1))
+                .map(|v| v.to_text())
+                .unwrap_or_default();
+            if text.is_empty() {
+                continue;
+            }
+            // An explicit format: without one, rust_xlsxwriter styles the link blue and underlined, which PHP does not.
+            let owned = format_at(r0, c0).map(|f| f.into_owned()).unwrap_or_else(Format::new);
+            // Excel stores a tooltip of at most 255 UTF-16 units; PHP writes any length. A longer one is dropped.
+            let tooltip = if link.tooltip.encode_utf16().count() <= 255 { link.tooltip.as_str() } else { "" };
+            // A URL with no scheme (`relative/a.html`) is a relative file link in PHP. rust_xlsxwriter
+            // rejects it, so it is written as `file://` + path, which it stores as a relative target.
+            let target = if link.url.contains("://") || link.url.contains(':') {
+                link.url.clone()
+            } else {
+                format!("file://{}", link.url)
+            };
+            sheet.write_url_with_options(r0, c0, target.as_str(), text, tooltip, Some(&owned))?;
+        }
+
+        // PhpSpreadsheet writes only `sheet="1"`. rust_xlsxwriter's defaults also lock objects and scenarios,
+        // so both are allowed here to write the same protection as PHP.
+        if let Some(password) = &spec.protection {
+            let mut options = ProtectionOptions::new();
+            options.edit_objects = true;
+            options.edit_scenarios = true;
+            sheet.protect_with_options(&options);
+            if let Some(password) = password {
+                sheet.protect_with_password(password);
+            }
+        }
+
+        // The number is the row a break follows, as PHP's `setBreak('A' . $row)` uses it.
+        let breaks: Vec<u32> = spec.page_breaks.iter().filter(|r| **r < 1_048_576).map(|r| *r as u32).collect();
+        if !breaks.is_empty() {
+            sheet.set_page_breaks(&breaks)?;
+        }
+
+        if let Some((r1, c1, r2, c2)) = spec.print_area {
+            sheet.set_print_area((r1 - 1) as u32, (c1 - 1) as u16, (r2 - 1) as u32, (c2 - 1) as u16)?;
+        }
+
+        if let Some((row, col)) = spec.freeze {
+            // (1, 1) freezes nothing and is not written; out-of-grid values are ignored.
+            if row >= 1 && valid_column(col) && (row > 1 || col > 1) && row <= 1_048_576 {
+                sheet.set_freeze_panes((row - 1) as u32, (col - 1) as u16)?;
+            }
+        }
+    }
+    Ok(workbook.save_to_buffer()?)
+}
+
+/// Writes plain sheets `(title, grid)` with no column formats, widths or freeze pane.
+pub fn write_sheets(sheets: &[(String, Vec<Vec<Value>>)]) -> Result<Vec<u8>, XlsxIoError> {
+    let specs: Vec<SheetSpec> = sheets
+        .iter()
+        .map(|(title, grid)| SheetSpec {
+            title: title.clone(),
+            grid: grid.clone(),
+            ..Default::default()
+        })
+        .collect();
+    write_sheet_specs(&specs)
+}
+
+/// Single-sheet convenience: optional headings followed by rows.
+pub fn write_xlsx(
+    sheet_title: &str,
+    headings: Option<&[String]>,
+    rows: &[Vec<Value>],
+) -> Result<Vec<u8>, XlsxIoError> {
+    let mut grid: Vec<Vec<Value>> = Vec::new();
+    if let Some(h) = headings {
+        grid.push(h.iter().map(|s| Value::Str(s.clone())).collect());
+    }
+    grid.extend(rows.iter().cloned());
+    write_sheets(&[(sheet_title.to_string(), grid)])
+}
+
+/// Reads every sheet of an XLSX file as `(name, grid)` in workbook order.
+///
+/// calamine trims leading empty rows and columns; they are re-added here so the
+/// grid index matches worksheet coordinates, as PhpSpreadsheet does.
+/// Sheets read from a workbook: `(title, rows)` pairs.
+pub type Sheets = Vec<(String, Vec<Vec<Value>>)>;
+
+pub fn read_xlsx_sheets(bytes: &[u8]) -> Result<Sheets, XlsxIoError> {
+    read_xlsx_sheets_with_links(bytes).map(|(sheets, _)| sheets)
+}
+
+/// Like `read_xlsx_sheets`, also returning each sheet's hyperlinks. Only the first cell of a link's
+/// range is used, and a link with no external target (an internal `location`) has an empty URL.
+pub fn read_xlsx_sheets_with_links(bytes: &[u8]) -> Result<(Sheets, Vec<Vec<CellLink>>), XlsxIoError> {
+    let mut wb: Xlsx<Cursor<Vec<u8>>> = open_workbook_from_rs(Cursor::new(bytes.to_vec()))
+        .map_err(|e: calamine::XlsxError| XlsxIoError::Read(e.to_string()))?;
+    let names = wb.sheet_names();
+    let mut out = Vec::new();
+    let mut links_out = Vec::new();
+    for name in names {
+        let links = wb
+            // A malformed link must not fail the import of the data: such links are read as none.
+            .hyperlinks_by_sheet_name(&name)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|h| CellLink {
+                row: h.range.start.0 as usize + 1,
+                col: h.range.start.1 as usize + 1,
+                url: h.target.unwrap_or_default(),
+                tooltip: h.tooltip.unwrap_or_default(),
+            })
+            .collect();
+        links_out.push(links);
+        let range = wb
+            .worksheet_range(&name)
+            .map_err(|e| XlsxIoError::Read(e.to_string()))?;
+        let (start_row, start_col) = range
+            .start()
+            .map(|(r, c)| (r as usize, c as usize))
+            .unwrap_or((0, 0));
+        let mut grid: Vec<Vec<Value>> = vec![Vec::new(); start_row];
+        for row in range.rows() {
+            let mut line = vec![Value::Null; start_col];
+            line.extend(row.iter().map(data_to_value));
+            grid.push(line);
+        }
+        out.push((name, grid));
+    }
+    Ok((out, links_out))
+}
+
+/// Reads the first sheet of an XLSX file into a grid (`grid[0]` = worksheet row 1).
+pub fn read_xlsx(bytes: &[u8]) -> Result<Vec<Vec<Value>>, XlsxIoError> {
+    read_xlsx_sheets(bytes)?
+        .into_iter()
+        .next()
+        .map(|(_, grid)| grid)
+        .ok_or_else(|| XlsxIoError::Read("workbook has no sheets".into()))
+}
+
+fn data_to_value(d: &Data) -> Value {
+    match d {
+        Data::Empty => Value::Null,
+        Data::Bool(b) => Value::Bool(*b),
+        Data::Int(i) => Value::Int(*i),
+        Data::Float(f) => Value::Float(*f),
+        // Date-formatted cells come back as their serial number, as PHP expects.
+        Data::DateTime(dt) => Value::Float(dt.as_f64()),
+        Data::String(s) => Value::Str(s.clone()),
+        other => Value::Str(other.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn xlsx_roundtrip() {
+        let headings = vec!["Name".to_string(), "Qty".to_string(), "Ok".to_string()];
+        let rows = vec![
+            vec![Value::Str("Ann".into()), Value::Int(3), Value::Bool(true)],
+            vec![Value::Str("Bob".into()), Value::Float(2.5), Value::Null],
+        ];
+        let bytes = write_xlsx("Sheet A/B", Some(&headings), &rows).unwrap();
+        let grid = read_xlsx(&bytes).unwrap();
+        assert_eq!(grid.len(), 3);
+        assert_eq!(grid[0][0], Value::Str("Name".into()));
+        assert_eq!(grid[1][0], Value::Str("Ann".into()));
+        assert_eq!(grid[1][1], Value::Float(3.0));
+        assert_eq!(grid[1][2], Value::Bool(true));
+        assert_eq!(grid[2][1], Value::Float(2.5));
+    }
+
+    #[test]
+    fn hyperlinks_round_trip_with_text_and_tooltip() {
+        let spec = SheetSpec {
+            title: "Links".into(),
+            grid: vec![
+                vec![Value::Str("Site".into()), Value::Str("Note".into())],
+                vec![Value::Str("https://x.test/a".into()), Value::Str("Beta".into())],
+                vec![Value::Str("".into()), Value::Str("Gamma".into())],
+            ],
+            links: vec![
+                CellLink { row: 2, col: 1, url: "https://x.test/a".into(), tooltip: "https://x.test/a".into() },
+                CellLink { row: 2, col: 2, url: "https://example.com".into(), tooltip: "Open it".into() },
+                // An empty URL writes no link.
+                CellLink { row: 3, col: 1, url: String::new(), tooltip: "ignored".into() },
+            ],
+            ..Default::default()
+        };
+        let bytes = write_sheet_specs(&[spec]).unwrap();
+        let (sheets, links) = read_xlsx_sheets_with_links(&bytes).unwrap();
+        assert_eq!(sheets[0].1[1][1], Value::Str("Beta".into()), "the link keeps the cell text");
+        let got: Vec<(usize, usize, &str, &str)> = links[0]
+            .iter()
+            .map(|l| (l.row, l.col, l.url.as_str(), l.tooltip.as_str()))
+            .collect();
+        assert_eq!(got, vec![(2, 1, "https://x.test/a", "https://x.test/a"), (2, 2, "https://example.com", "Open it")]);
+    }
+
+    #[test]
+    fn hyperlink_tooltip_limit_and_relative_urls() {
+        let long = "t".repeat(300);
+        let spec = SheetSpec {
+            title: "L".into(),
+            grid: vec![vec![Value::Str("https://x.test".into()), Value::Str("b".into())]],
+            links: vec![
+                CellLink { row: 1, col: 1, url: "https://x.test".into(), tooltip: long },
+                // A URL without a scheme is a relative file link, as PHP writes it (`file://` + path here).
+                CellLink { row: 1, col: 2, url: "Beta.html".into(), tooltip: String::new() },
+            ],
+            ..Default::default()
+        };
+        let bytes = write_sheet_specs(&[spec]).unwrap();
+        let (_, links) = read_xlsx_sheets_with_links(&bytes).unwrap();
+        assert_eq!(links[0][1].url, "Beta.html", "a relative link keeps its path");
+        let ok = SheetSpec {
+            title: "L".into(),
+            grid: vec![vec![Value::Str("https://x.test".into())]],
+            links: vec![CellLink { row: 1, col: 1, url: "https://x.test".into(), tooltip: "t".repeat(300) }],
+            ..Default::default()
+        };
+        let bytes = write_sheet_specs(&[ok]).unwrap();
+        let (_, links) = read_xlsx_sheets_with_links(&bytes).unwrap();
+        assert_eq!(links[0][0].url, "https://x.test");
+        assert_eq!(links[0][0].tooltip, "", "a tooltip over Excel's 255 units is dropped");
+    }
+
+    #[test]
+    fn long_and_unusual_titles_do_not_fail() {
+        let emoji_title: String = "😀".repeat(32);
+        let rows = vec![vec![Value::Int(1)]];
+        assert!(write_xlsx(&emoji_title, None, &rows).is_ok());
+        assert!(write_xlsx("'lead and trail'", None, &rows).is_ok());
+    }
+
+    #[test]
+    fn duplicate_title_after_truncation_stays_unique() {
+        let long: String = "A".repeat(31);
+        let bytes = write_sheets(&[
+            (long.clone(), vec![vec![Value::Int(1)]]),
+            (long.clone(), vec![vec![Value::Int(2)]]),
+        ])
+        .unwrap();
+        let sheets = read_xlsx_sheets(&bytes).unwrap();
+        assert_eq!(sheets.len(), 2);
+        assert_ne!(sheets[0].0, sheets[1].0);
+        assert!(sheets[1].0.chars().count() <= 31);
+    }
+
+    #[test]
+    fn multiple_sheets_get_unique_titles_and_roundtrip() {
+        let a = vec![vec![Value::Str("a".into())]];
+        let b = vec![vec![Value::Str("b".into())]];
+        let bytes = write_sheets(&[("Same".to_string(), a), ("Same".to_string(), b)]).unwrap();
+        let sheets = read_xlsx_sheets(&bytes).unwrap();
+        assert_eq!(sheets.len(), 2);
+        assert_eq!(sheets[0].0, "Same");
+        assert_eq!(sheets[1].0, "Same1");
+        assert_eq!(sheets[1].1[0][0], Value::Str("b".into()));
+    }
+
+    #[test]
+    fn out_of_range_and_invalid_style_inputs_do_not_fail_or_wrap() {
+        let spec = SheetSpec {
+            title: "Edge".into(),
+            grid: vec![vec![Value::Float(1.0)]],
+            column_formats: vec![(65_537, "0.000".into()), (0, "0".into())],
+            column_widths: vec![(16_385, 30.0), (1, 0.0), (2, -5.0)],
+            freeze: Some((0, 2)),
+            styles: Vec::new(),
+            ..Default::default()
+        };
+        // Must succeed: no error from an out-of-grid column, and no wrap onto column A.
+        let bytes = write_sheet_specs(&[spec]).unwrap();
+        assert_eq!(read_xlsx(&bytes).unwrap()[0][0], Value::Float(1.0));
+    }
+
+    #[test]
+    fn styles_keep_values_and_merge_with_column_formats() {
+        use crate::style::{parse_range, CellStyle, HAlign};
+        let spec = SheetSpec {
+            title: "Styled".into(),
+            grid: vec![
+                vec![Value::Str("Price".into()), Value::Str("Note".into())],
+                vec![Value::Float(1234.5), Value::Str("x".into())],
+                vec![Value::Int(7)],
+            ],
+            column_formats: vec![(1, "#,##0.00".into())],
+            column_widths: Vec::new(),
+            freeze: None,
+            styles: vec![
+                (parse_range("A1:B1").unwrap(), CellStyle { bold: Some(true), fill_color: Some(0xFFFF00), ..Default::default() }),
+                (parse_range("2").unwrap(), CellStyle { horizontal: Some(HAlign::Center), wrap_text: Some(true), ..Default::default() }),
+                (parse_range("C3:E5").unwrap(), CellStyle { italic: Some(true), font_size: Some(14.0), ..Default::default() }),
+            ],
+            ..Default::default()
+        };
+        let bytes = write_sheet_specs(&[spec]).unwrap();
+        let back = read_xlsx(&bytes).unwrap();
+        assert_eq!(back[0][0], Value::Str("Price".into()));
+        assert_eq!(back[1][0], Value::Float(1234.5));
+        // XLSX stores numbers as floats, so an integer comes back as Float (documented deviation).
+        assert_eq!(back[2][0], Value::Float(7.0));
+    }
+
+    #[test]
+    fn formats_widths_and_freeze_do_not_change_values() {
+        let spec = SheetSpec {
+            title: "Styled".into(),
+            grid: vec![
+                vec![Value::Str("Price".into())],
+                vec![Value::Float(1234.5)],
+                vec![Value::Int(7)],
+            ],
+            column_formats: vec![(1, "#,##0.00".into())],
+            column_widths: vec![(1, 20.0)],
+            freeze: Some((2, 1)),
+            styles: Vec::new(),
+            ..Default::default()
+        };
+        let bytes = write_sheet_specs(&[spec]).unwrap();
+        let grid = read_xlsx(&bytes).unwrap();
+        assert_eq!(grid[1][0], Value::Float(1234.5));
+        assert_eq!(grid[2][0], Value::Float(7.0));
+    }
+}

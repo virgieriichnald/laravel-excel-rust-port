@@ -1,0 +1,9 @@
+# Rust build output
+rust/target/
+# PHP dependencies and generated files for the verification project
+verification/php/e2e/vendor/
+verification/php/e2e/.phpunit.result.cache
+# Excel outputs written by the probes
+*.xlsx
+!rust/tests/fixtures/*.xlsx
+*.json.tmp

@@ -1,0 +1,16 @@
+[package]
+name = "laravel_excel_port"
+version = "0.1.0"
+edition = "2021"
+description = "Phase 1 Rust port of maatwebsite/excel core import/export semantics (unverified: not yet compiled)"
+license = "MIT"
+
+[dependencies]
+calamine = "0.40.0"
+csv = "1"
+quick-xml = "0.42"
+rust_xlsxwriter = "0.106.0"
+unicode-general-category = "1"
+zip = "9"
+
+[dev-dependencies]

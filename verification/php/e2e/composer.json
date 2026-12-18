@@ -1,0 +1,7 @@
+{
+  "minimum-stability": "dev",
+  "prefer-stable": true,
+  "repositories": [ { "type": "path", "url": "D:/Laravel-Excel-4.x", "options": { "symlink": false } } ],
+  "require": { "maatwebsite/excel": "*", "orchestra/testbench": "^11.4" },
+  "config": { "allow-plugins": { "phpstan/extension-installer": true } }
+}
