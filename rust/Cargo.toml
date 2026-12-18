@@ -11,6 +11,7 @@ csv = "1"
 quick-xml = "0.42"
 rust_xlsxwriter = "0.106.0"
 unicode-general-category = "1"
+html2pdf-rs = { git = "https://github.com/virgieriichnald/dompdf-rust", rev = "87766f14ecd7c9a367a41e8b5e85c84ee98e1f9e" }
 zip = "9"
 
 [dev-dependencies]

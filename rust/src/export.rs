@@ -17,6 +17,8 @@ pub enum Format {
     Html,
     /// `Excel::ODS`: an OpenDocument spreadsheet (see `ods_export`).
     Ods,
+    /// `Excel::DOMPDF`: the HTML export rendered to PDF by `html2pdf-rs` (a dompdf port).
+    Pdf,
 }
 
 #[derive(Debug)]
@@ -344,6 +346,24 @@ pub fn export_workbook_with_events(
             // The sheet list is written only for several sheets (see `html_export::write_html`).
             Ok(crate::html_export::write_html(&sheets_out, sheets.len() > 1).into_bytes())
         }
+        Format::Pdf => {
+            // The same HTML as `Format::Html`. PhpSpreadsheet's dompdf writer uses the sheet's paper size,
+            // which defaults to Letter (PageSetup::getPaperSizeDefault), in portrait.
+            let mut sheets_out: Vec<(String, Vec<Vec<Value>>)> = Vec::new();
+            for (i, sheet) in sheets.iter().enumerate() {
+                on_event(ExportEvent::BeforeSheet(i));
+                sheet_settings(*sheet)?;
+                sheets_out.push((sheet.title().unwrap_or_else(|| "Worksheet".to_string()), build_grid(*sheet)?));
+                on_event(ExportEvent::AfterSheet(i));
+            }
+            on_event(ExportEvent::BeforeWriting);
+            let html = crate::html_export::write_pdf_html(&sheets_out, sheets.len() > 1);
+            Ok(html2pdf_rs::render_html_bytes_with_options(
+                html.as_bytes(),
+                std::path::Path::new("."),
+                &html2pdf_rs::Options::paper("letter").unwrap_or_default(),
+            ))
+        }
         Format::Xlsx => {
             let mut specs: Vec<xlsx_io::SheetSpec> = Vec::new();
             for (i, sheet) in sheets.iter().enumerate() {
@@ -430,6 +450,19 @@ fn write_grid_csv(grid: &[Vec<Value>], opts: crate::csv_io::CsvOptions) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pdf_export_is_a_pdf_document() {
+        struct Two;
+        impl Export for Two {
+            fn rows(&self) -> Vec<Vec<Value>> {
+                vec![vec![Value::Str("Name".into()), Value::Int(3)], vec![Value::Str("Ann".into()), Value::Null]]
+            }
+        }
+        let bytes = export_bytes(&Two, Format::Pdf).unwrap();
+        assert!(bytes.starts_with(b"%PDF-"), "not a PDF: {:?}", &bytes[..bytes.len().min(8)]);
+        assert!(bytes.windows(5).any(|w| w == b"%%EOF"));
+    }
     use crate::column::ColumnKind;
     use crate::xlsx_io::read_xlsx;
 

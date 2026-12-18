@@ -973,3 +973,27 @@ Deviasi yang tersisa:
 Yang belum:
 - Impor ODS.
 - Sinkronisasi ke repo GitHub. Commit dan push belum dilakukan.
+
+## 38. Export PDF (`Excel::DOMPDF`) dengan dompdf-rust
+
+Keputusan: PDF dirender oleh `html2pdf-rs`, fork Rust dari dompdf di `https://github.com/virgieriichnald/dompdf-rust`. Dependensinya dikunci ke commit `87766f14ecd7c9a367a41e8b5e85c84ee98e1f9e` di `rust/Cargo.toml`.
+
+Lisensi: repo itu berlisensi LGPL karena fork dari dompdf, sedangkan proyek ini MIT. LGPL mengizinkan pemakaian sebagai library dari proyek MIT. Jika binari yang memuat library ini didistribusikan, kewajiban LGPL berlaku (misalnya izin relink atau menyertakan lisensinya). Hal ini perlu diperiksa sebelum rilis.
+
+Cara kerja: `Format::Pdf` memakai `html_export::write_pdf_html`, yaitu HTML yang meniru `generateHTMLAll` PhpSpreadsheet (blok `<style>` dengan font 11pt Calibri, `@page` per sheet dengan margin 0.7in/0.75in, lebar kolom 42pt, tinggi baris 15pt, kelas `s`/`n`/`b`/`null`). HTML itu dirender dengan `html2pdf_rs::render_html_bytes_with_options` memakai kertas Letter, karena PhpSpreadsheet memakai Letter sebagai default `PageSetup`.
+
+Verifikasi (data uji: `Name | 3` dan `Ann | kosong`):
+- Ukuran halaman sama: 612 x 792 pt, satu halaman.
+- Teks hasil ekstraksi `pdftotext -layout` identik.
+- Ukuran font sama: 11pt. Urutan dan jumlah teks sama.
+- Tes PHP `PdfExportTest` memakai `Excel::DOMPDF` dengan dompdf 3 yang dipasang di proyek e2e scratchpad, bukan di repo.
+- Tes Rust: 128 lulus, clippy 0 warning.
+
+Deviasi yang tersisa:
+- **Posisi dan lebar tabel berbeda.** Dompdf menyesuaikan lebar tabel dengan isinya (`x=34.8`, `3` di `x=114.8`). `html2pdf-rs` membuat tabel melebar penuh area halaman (`x=51.1`, `3` di `x=554.7`, rata kanan di tepi kanan). Ini perbedaan algoritma layout tabel di `html2pdf-rs`, bukan di ekspor. Memperbaikinya berarti mengubah layout tabel di repo dompdf-rust.
+- Lebar kolom dan tinggi baris kustom belum dibaca dari sheet. Hanya nilai default yang ditulis.
+- Formula ditulis sebagai teks (`=1+2`), tidak dihitung. Dompdf dari PhpSpreadsheet menampilkan nilai hitung (`3`).
+- Tag struktur PDF (MCID, Artifact) ditulis oleh `html2pdf-rs`. Ini tidak diminta, dan tidak memengaruhi teks.
+- Impor PDF tidak didukung (`FormatNotSupported`).
+
+Hasil: tes Rust 128 lulus, clippy 0 warning.
