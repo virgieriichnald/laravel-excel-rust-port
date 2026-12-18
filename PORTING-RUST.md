@@ -1404,7 +1404,7 @@ Aturan (`two_digit_year_parts` di `src/dates.rs`), dengan `yy` = 1932..1999 untu
 - Hasil yang tidak valid (bulan di luar 1..12 atau hari di luar bulan) menjadi `None`, sama dengan PHP.
 
 Kasus yang tidak direproduksi (tetap `None`, sel tetap teks):
-- Triplet yang mengandung `0`. Dari 397 kasus, PHP menghasilkan tanggal untuk 273 kasus (contoh `0/1/0` = bulan 1, hari hari ini, tahun hari ini; `1/1/0` = 1 Desember 2026). Tiap kasus punya aturan pengisian bagian nol sendiri yang belum diturunkan, dan aturan yang dicoba (mengisi dengan hari ini lalu memakai aturan di atas) hanya cocok 303 dari 397. Karena itu kasus ini dibiarkan `None`.
+- Triplet yang mengandung `0` (397 kasus, dari 1728 triplet): sekarang direproduksi (`dates.rs::zero_part_parts`). Alurnya sama dengan `DateValue::fromString2`: angka 32 sampai 99 menjadi 1932 sampai 1999, `0` sebagai bagian terakhir menjadi tahun ini (`strtok(...) ?: format('Y')`), lalu `setUpArray` membaca "a-b-c" dengan `date_parse`. Bulan di atas 12 adalah galat parse, sehingga "b-a-c" dibaca. Bagian nol hasil diganti tanggal hari ini (`replaceIfEmpty`), lalu tanggal harus valid. Dicek terhadap tabel PHP: 1728 dari 1728 triplet cocok. Kasus yang tersisa: tidak ada.
 - Triplet dengan `a > 31` dan `c > 31` sudah cocok (`None`).
 - Tanggal dua digit dengan jam (`15/01/24 10:00`). Aturan tidak diturunkan dan tetap `None`, karena token jam mengubah urutan timelib.
 - Tahun 2 digit tanpa urutan yang jelas di luar tabel (misalnya bagian lebih dari dua digit) tetap sesuai aturan lama.

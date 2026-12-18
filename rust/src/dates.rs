@@ -148,11 +148,12 @@ fn resolve_date_tokens(tokens: &[&str], has_time: bool, has_time_fraction: bool,
                     (ci, ai, bi)
                 }
             } else if a.len() <= 2 && b.len() <= 2 && c.len() <= 2 && !has_time {
-                // A two-digit year (§59). Numbers with a zero part keep the old rule (None).
+                // A two-digit year (§59). A zero part takes today's value.
                 if ai == 0 || bi == 0 || ci == 0 {
-                    return None;
+                    zero_part_parts(ai, bi, ci, today)?
+                } else {
+                    two_digit_year_parts(ai, bi, ci)?
                 }
-                two_digit_year_parts(ai, bi, ci)?
             } else {
                 return None;
             }
@@ -250,6 +251,37 @@ fn two_digit_year_parts(a: i64, b: i64, c: i64) -> Option<(i64, i64, i64)> {
     } else {
         (year(c), b, a)
     };
+    valid_parts(parts).then_some(parts)
+}
+
+/// Three numbers of at most two digits, one of them zero (§59). `DateValue::fromString2` turns numbers 32 to 99
+/// into 1932 to 1999, and a zero third number into the current year. `setUpArray` then reads "a-b-c" with
+/// `date_parse`; a month above 12 is a parse error, and "b-a-c" is read instead. A zero part of the result
+/// takes today's value (`replaceIfEmpty`), and the date must be valid. The rules were checked against
+/// PhpSpreadsheet for all 397 triplets with a zero part.
+fn zero_part_parts(a: i64, b: i64, c: i64, today: (i64, i64, i64)) -> Option<(i64, i64, i64)> {
+    let year_if_above_31 = |v: i64| if v > 31 && v < 100 { 1900 + v } else { v };
+    let (tv1, tv2) = (year_if_above_31(a), year_if_above_31(b));
+    let mut tv3 = year_if_above_31(c);
+    if tv3 == 0 {
+        // `strtok(...) ?: format('Y')`: a zero last number is empty, so the current year is used.
+        tv3 = today.0;
+    }
+    // `adjustYear`: a small last number after a small first and second is a year 2000 to 2011.
+    if tv1 < 31 && tv2 < 12 && tv3 < 12 {
+        tv3 += 2000;
+    }
+    // timelib on "x-y-z": a year last gives (z, y, x); otherwise the year is 2000 + x (or x, if it is a year).
+    let parse = |x: i64, y: i64, z: i64| {
+        let (year, month, day) = if z >= 1000 {
+            (z, y, x)
+        } else {
+            (if x >= 1000 { x } else { 2000 + x }, y, z)
+        };
+        (month <= 12).then_some((year, month, day))
+    };
+    let (year, month, day) = parse(tv1, tv2, tv3).or_else(|| parse(tv2, tv1, tv3))?;
+    let parts = (year, if month == 0 { today.1 } else { month }, if day == 0 { today.2 } else { day });
     valid_parts(parts).then_some(parts)
 }
 
@@ -365,18 +397,18 @@ mod tests {
         // tests/fixtures/php_triplet_dates.txt: PhpSpreadsheet stringToExcel for every triplet of the values
         // 0, 1, 2, 5, 12, 13, 24, 31, 32, 69, 70, 99, separated by `/`. Empty = PHP returned false (§59).
         let table = include_str!("../tests/fixtures/php_triplet_dates.txt");
-        let (mut checked, mut zero_parts) = (0, 0);
+        let mut checked = 0;
+        let mut zero_parts = 0;
         for line in table.lines() {
             let (input, php) = line.split_once('\t').unwrap();
             if input.split('/').any(|p| p == "0") {
-                zero_parts += 1; // Not reproduced yet: zero parts take today's values (§59).
-                continue;
+                zero_parts += 1;
             }
             let expected: Option<f64> = if php.is_empty() { None } else { Some(php.parse().unwrap()) };
             assert_eq!(php_date_string_to_excel_on(input, TODAY), expected, "{input}");
             checked += 1;
         }
-        assert_eq!((checked, zero_parts), (1331, 397));
+        assert_eq!((checked, zero_parts), (1728, 397));
     }
 
     #[test]
