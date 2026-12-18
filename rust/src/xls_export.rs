@@ -1,8 +1,9 @@
 //! XLS export (`Excel::XLS`): a BIFF8 workbook stream in an OLE2 compound file, laid out as PhpSpreadsheet's
 //! `Writer\Xls` does (record order, COLINFO widths in 1/256 character, SST continued every 8224 bytes).
-//! Values and formulas: cell styles, links, comments and drawings are not written (PORTING-RUST.md §44, §47).
+//! Values, formulas and hyperlinks: cell styles, comments and drawings are not written (PORTING-RUST.md §44, §47, §53).
 
 use crate::value::Value;
+use crate::xlsx_io::CellLink;
 use std::collections::HashMap;
 use std::io::{Cursor, Write};
 
@@ -31,6 +32,13 @@ const NUMBER: u16 = 0x0203;
 const BOOLERR: u16 = 0x0205;
 const LABELSST: u16 = 0x00FD;
 const FORMULA: u16 = 0x0006;
+const HLINK: u16 = 0x01B8;
+
+/// The undocumented parts PhpSpreadsheet's `Writer\Xls` writes in every hyperlink record (`writeUrlWeb`).
+const HLINK_CLSID_1: [u8; 20] = [0xD0, 0xC9, 0xEA, 0x79, 0xF9, 0xBA, 0xCE, 0x11, 0x8C, 0x82, 0x00, 0xAA, 0x00, 0x4B, 0xA9, 0x0B, 0x02, 0, 0, 0];
+const HLINK_CLSID_2: [u8; 16] = [0xE0, 0xC9, 0xEA, 0x79, 0xF9, 0xBA, 0xCE, 0x11, 0x8C, 0x82, 0x00, 0xAA, 0x00, 0x4B, 0xA9, 0x0B];
+/// Option flags for a link to a file or URL, without a text part.
+const HLINK_FILE_OR_URL: u32 = 0x03;
 
 /// The width PhpSpreadsheet gives a column of the Calibri 11 default font.
 const DEFAULT_COL_WIDTH: f64 = 9.140_625;
@@ -44,6 +52,8 @@ pub struct XlsSheet {
     pub title: String,
     pub grid: Vec<Vec<Value>>,
     pub column_widths: Vec<(usize, f64)>,
+    /// Hyperlinks, by 1-based row and column. Only the URL is written; the cell keeps its value.
+    pub links: Vec<CellLink>,
 }
 
 /// Writes the workbook as an XLS file. Errors name what Excel cannot store.
@@ -180,8 +190,37 @@ fn sheet_body(sheet: &XlsSheet, sst: &mut Sst) -> Result<Vec<u8>, String> {
             }
         }
     }
+    for link in &sheet.links {
+        if link.url.is_empty() || link.row == 0 || link.col == 0 || link.row > MAX_ROWS || link.col > MAX_COLS {
+            continue;
+        }
+        hlink(&mut out, (link.row - 1) as u16, (link.col - 1) as u16, &link.url)?;
+    }
     record(&mut out, EOF, &[]);
     Ok(out)
+}
+
+/// One `HLINK` record for a cell. PhpSpreadsheet writes every URL this way, including `internal:` ones:
+/// its check for those is a pattern whose delimiter is `[`, so it never matches (PORTING-RUST.md §53).
+/// The URL is UTF-16 with a zero terminator, where PhpSpreadsheet splits it byte by byte.
+fn hlink(out: &mut Vec<u8>, row: u16, col: u16, url: &str) -> Result<(), String> {
+    let mut text: Vec<u8> = url.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+    text.extend_from_slice(&[0, 0]);
+    let mut data = Vec::with_capacity(52 + text.len());
+    data.extend_from_slice(&row.to_le_bytes());
+    data.extend_from_slice(&row.to_le_bytes());
+    data.extend_from_slice(&col.to_le_bytes());
+    data.extend_from_slice(&col.to_le_bytes());
+    data.extend_from_slice(&HLINK_CLSID_1);
+    data.extend_from_slice(&HLINK_FILE_OR_URL.to_le_bytes());
+    data.extend_from_slice(&HLINK_CLSID_2);
+    data.extend_from_slice(&(text.len() as u32).to_le_bytes());
+    data.extend_from_slice(&text);
+    if data.len() > MAX_RECORD {
+        return Err(format!("a hyperlink is longer than {} bytes", MAX_RECORD - 52));
+    }
+    record(out, HLINK, &data);
+    Ok(())
 }
 
 /// The ptg tokens of a formula cell (text starting with `=`), or `None` when the cell is not a formula or
@@ -390,7 +429,7 @@ mod tests {
     use super::*;
 
     fn sheet(title: &str, grid: Vec<Vec<Value>>) -> XlsSheet {
-        XlsSheet { title: title.into(), grid, column_widths: Vec::new() }
+        XlsSheet { title: title.into(), grid, column_widths: Vec::new(), links: Vec::new() }
     }
 
     #[test]
@@ -471,6 +510,19 @@ mod tests {
         assert_eq!(values.get_value((1, 1)), Some(&Data::String("=NOSUCH(1)".into())));
         // The cached result of a formula record is 0: nothing is calculated when the file is written.
         assert_eq!(values.get_value((0, 1)), Some(&Data::Float(0.0)));
+    }
+
+    #[test]
+    fn hyperlinks_are_written_as_hlink_records_and_read_back() {
+        let mut s = sheet("One", vec![vec![Value::Str("a".into())], vec![Value::Str("b".into())]]);
+        s.links = vec![
+            CellLink { row: 1, col: 1, url: "https://ok.test/x".into(), tooltip: String::new() },
+            CellLink { row: 2, col: 1, url: "internal:One!A1".into(), tooltip: String::new() },
+        ];
+        let bytes = write_xls(&[s]).unwrap();
+        let links = crate::xls_links::read_xls_links(&bytes).unwrap();
+        let got: Vec<(usize, usize, &str)> = links[0].iter().map(|l| (l.row, l.col, l.url.as_str())).collect();
+        assert_eq!(got, vec![(1, 1, "https://ok.test/x"), (2, 1, "internal:One!A1")]);
     }
 
     #[test]

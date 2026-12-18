@@ -394,10 +394,12 @@ pub fn export_workbook_with_events(
                         column_widths.push((col, width));
                     }
                 }
+                let parts = build_sheet(*sheet)?;
                 xls_sheets.push(crate::xls_export::XlsSheet {
                     title: sheet.title().unwrap_or_default(),
-                    grid: build_grid(*sheet)?,
+                    grid: parts.grid,
                     column_widths,
+                    links: parts.links,
                 });
                 on_event(ExportEvent::AfterSheet(i));
             }

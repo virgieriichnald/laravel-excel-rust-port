@@ -1286,7 +1286,21 @@ Belum dikerjakan:
 - **Chart `bubble` dan kombinasi.** rust_xlsxwriter tidak menyediakannya.
 - **Event `AfterBatch` terhadap `AfterSheet`** (§49). Urutan event tetap berbeda dari Laravel.
 - **Tanggal dua digit tahun.** PhpSpreadsheet memakai `DateValue::fromString2` dan `date_parse` bawaan. Perilaku Rust belum diuji terhadap PHP.
-- **Ekspor XLS hyperlink.** Belum dicek apakah ekspor XLS menulis `HLINK`. Hanya impor yang diverifikasi di §51.
 - **Verifikasi Excel.** Nilai cache formula dan hyperlink XLS belum dibuka di Excel, hanya di LibreOffice dan PhpSpreadsheet.
 
 Tidak dikerjakan karena keputusan pengguna: impor model dan queue (sudah diputuskan: trait persist sendiri, tanpa antrean, §49), dan PDF (ditunda oleh pengguna).
+
+## 53. Hyperlink pada ekspor XLS
+
+`xls_export::write_xls` menulis satu record `HLINK` (0x01B8) per sel berlink, sebelum `EOF`. Isinya mengikuti `Writer\Xls\Worksheet::writeUrlWeb`: rentang baris dan kolom (0-based), 20 byte pertama yang tidak terdokumentasi, opsi `0x03` (file atau URL, tanpa teks), 16 byte moniker URL, panjang URL dalam byte, lalu URL UTF-16LE dengan terminator nol. `build_sheet` mengisi `XlsSheet::links`, jadi link yang sama dipakai XLSX dan XLS. Sel yang berisi nilai tetap menyimpan nilainya; link tidak mengganti teks.
+
+**Temuan PHP:** `writeUrlRange` memanggil `Preg::isMatch('[^internal:]', $url)`. Karena `[` dipakai sebagai pembatas, pola ini sebenarnya mencocokkan teks `^internal:]`, dan tidak pernah cocok. Akibatnya semua URL, termasuk `internal:`, ditulis sebagai URL web. Dibuktikan dengan PhpSpreadsheet: `setUrl('internal:One!A1')` dibaca kembali sebagai `internal:One!A1`, bukan `sheet://One!A1`. Rust meniru hasil ini.
+
+**Verifikasi:** file yang ditulis PhpSpreadsheet berisi tiga link (`https://ok.test/x?y=1`, `internal:One!A1`, `mailto:a@b.test`). File yang ditulis Rust dengan link yang sama dibaca PhpSpreadsheet dan hasilnya identik. Tes `hyperlinks_are_written_as_hlink_records_and_read_back` juga membacanya lewat `xls_links`.
+
+**Deviasi yang disengaja:**
+- URL non-ASCII. PhpSpreadsheet memecah URL per byte (`Preg::split("''")` tanpa flag `u`), jadi `https://ok.test/café` terbaca kembali sebagai `https://ok.test/cafÃ©`. Rust menulis UTF-16LE yang benar, sehingga terbaca `café`. Ini sengaja tidak meniru kerusakan PHP.
+- URL di atas 8172 byte (8224 dikurangi 52 byte header record) ditolak dengan galat. PHP menulis record yang melebihi batas, yang tidak bisa dibaca Excel. Batas ini tidak diuji terhadap PHP.
+- Link `external:` tidak ditangani secara khusus. Karena cabang `external:` di PHP juga tidak pernah tercapai, semuanya ditulis sebagai URL web, sama seperti PHP.
+
+Tidak ada perubahan di jalur XLSX.
