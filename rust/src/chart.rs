@@ -58,6 +58,9 @@ pub struct Chart {
     pub offset_y: u32,
     pub width: u32,
     pub height: u32,
+    /// The bottom-right cell and its offsets in pixels (`setBottomRightPosition`). When set, the size is
+    /// the distance between the two corners, and `width` and `height` are not used (§56).
+    pub bottom_right: Option<(String, u32, u32)>,
 }
 
 impl Chart {
@@ -76,7 +79,19 @@ impl Chart {
             offset_y: 0,
             width: 480,
             height: 288,
+            bottom_right: None,
         }
+    }
+
+    /// Ends the chart at `cell`, with PhpSpreadsheet's default offset of 10 pixels in each direction.
+    pub fn with_bottom_right(self, cell: impl Into<String>) -> Chart {
+        self.with_bottom_right_offset(cell, 10, 10)
+    }
+
+    /// Ends the chart at `cell`, offset by `(x, y)` pixels inside that cell.
+    pub fn with_bottom_right_offset(mut self, cell: impl Into<String>, x: u32, y: u32) -> Chart {
+        self.bottom_right = Some((cell.into(), x, y));
+        self
     }
 }
 
@@ -122,6 +137,8 @@ pub struct ResolvedChart {
     pub offset_y: u32,
     pub width: u32,
     pub height: u32,
+    /// 1-based row and column of the bottom-right cell, with its offsets in pixels.
+    pub bottom_right: Option<(usize, usize, u32, u32)>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -135,6 +152,13 @@ pub struct ResolvedSeries {
 pub fn resolve(chart: &Chart) -> Result<ResolvedChart, ExportError> {
     let (row, col) = crate::column_ref::parse_cell(&chart.top_left)
         .ok_or_else(|| ExportError::InvalidChartPosition(chart.top_left.clone()))?;
+    let bottom_right = match &chart.bottom_right {
+        Some((cell, x, y)) => {
+            let (r, c) = crate::column_ref::parse_cell(cell).ok_or_else(|| ExportError::InvalidChartPosition(cell.clone()))?;
+            Some((r, c, *x, *y))
+        }
+        None => None,
+    };
     let mut series = Vec::with_capacity(chart.series.len());
     for s in &chart.series {
         let values = parse_range(&s.values).ok_or_else(|| ExportError::InvalidChartRange(s.values.clone()))?;
@@ -158,12 +182,22 @@ pub fn resolve(chart: &Chart) -> Result<ResolvedChart, ExportError> {
         offset_y: chart.offset_y,
         width: chart.width,
         height: chart.height,
+        bottom_right,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bottom_right_cell_is_resolved_with_its_offsets() {
+        let mut chart = Chart::new("c", ChartKind::Column, "E1").with_bottom_right("K16");
+        chart.series = vec![ChartSeries { name: None, categories: None, values: "B1:B2".into() }];
+        assert_eq!(resolve(&chart).unwrap().bottom_right, Some((16, 11, 10, 10)));
+        let custom = Chart::new("c", ChartKind::Column, "E1").with_bottom_right_offset("K16", 3, 7);
+        assert_eq!(resolve(&custom).unwrap().bottom_right, Some((16, 11, 3, 7)));
+    }
 
     #[test]
     fn ranges_parse_as_cells_or_corners_in_any_order() {

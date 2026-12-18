@@ -1071,7 +1071,7 @@ Seri: nama literal (opsional), rentang kategori (opsional), dan rentang nilai. R
 Verifikasi: chart yang sama dibuat dua kali, dengan Laravel `WithCharts` (PHP) dan dengan Rust. Keduanya dibaca PhpSpreadsheet (`setIncludeCharts(true)`). Dibandingkan: tipe grup (`barChart`, `pieChart`), arah (`col`), pengelompokan (`clustered`), judul, judul sumbu x dan y, legenda (`b`, `r`), posisi kiri-atas dan kanan-bawah (`E1`→`K16`, `E18`→`K33`), dan referensi rentang tiap seri. Diff hanya menunjukkan deviasi di bawah.
 
 Deviasi:
-- **Posisi dan ukuran.** PhpSpreadsheet memakai sel kiri-atas dan kanan-bawah. Rust memakai sel kiri-atas plus ukuran dalam piksel (default 480×288). Dengan ukuran 384×300 hasilnya sama dengan `E1`→`K16` pada lebar kolom dan tinggi baris default. Ukuran lain harus dihitung manual.
+- **Posisi dan ukuran.** PhpSpreadsheet memakai sel kiri-atas dan kanan-bawah. Rust memakai sel kiri-atas plus ukuran dalam piksel (default 480×288). Dengan ukuran 384×300 hasilnya sama dengan `E1`→`K16` pada lebar kolom dan tinggi baris default. Ukuran lain harus dihitung manual. (Sejak §56, `Chart::with_bottom_right` menghitung ukurannya dari sel.)
 - **Penulisan referensi sheet.** PhpSpreadsheet menulis `'Sales'!$A$2:$A$4`. `rust_xlsxwriter` menulis `Sales!$A$2:$A$4` karena nama tanpa spasi tidak perlu kutip. Keduanya valid di Excel.
 - **Cache nilai.** `rust_xlsxwriter` menulis cache nilai seri, PhpSpreadsheet tidak. Excel menghitung ulang dari sel, jadi tidak ada efek visual.
 - **Nama seri literal.** PhpSpreadsheet menulis `<c:tx><c:strRef><c:f/>…` dan pembacanya mengenali nama itu. `rust_xlsxwriter` menulis `<c:tx><c:v>Sales</c:v>`. Excel membaca keduanya sebagai nama yang sama, tetapi pembaca PhpSpreadsheet mengembalikan `null` untuk nama versi Rust.
@@ -1281,7 +1281,7 @@ Dikerjakan di siklus ini tetapi dengan deviasi yang tetap:
 
 Belum dikerjakan:
 - ~~**`Int` di atas 2^53** (§34).~~ Selesai di §55.
-- **Anchor drawing `oneCellAnchor`, dan ukuran chart dengan bottom-right cell.** PHP memakai `oneCellAnchor` dan `setBottomRightPosition`, sedangkan Rust memakai `twoCellAnchor` dengan ukuran piksel. Perlu patch XML pada drawing dan chart.
+- ~~**Anchor drawing `oneCellAnchor`, dan ukuran chart dengan bottom-right cell.**~~ Chart: selesai di §56. Gambar (`oneCellAnchor`) belum diverifikasi ulang terhadap PHP.
 - **Chart `bubble` dan kombinasi.** rust_xlsxwriter tidak menyediakannya.
 - **Event `AfterBatch` terhadap `AfterSheet`** (§49). Urutan event tetap berbeda dari Laravel.
 - **Tanggal dua digit tahun.** PhpSpreadsheet memakai `DateValue::fromString2` dan `date_parse` bawaan. Perilaku Rust belum diuji terhadap PHP.
@@ -1335,3 +1335,22 @@ Verifikasi (`scratchpad/golden/e2e/bigint_read.php`): lima nilai (`9007199254740
 
 Deviasi:
 - Impor Rust membaca sel teks itu sebagai string (sama dengan PHP). Impor tidak diuji untuk bilangan yang tersimpan sebagai angka di atas batas, karena calamine membacanya sebagai `f64`. Jika file dari luar berisi angka seperti itu, Rust membulatkannya. Cara PHP membaca angka semacam itu belum diuji, jadi ini belum dinyatakan sama.
+
+## 56. Chart dengan sel kanan-bawah
+
+PhpSpreadsheet menulis chart dengan `setTopLeftPosition` dan `setBottomRightPosition` sebagai `xdr:twoCellAnchor` dengan sel dan offset. Default offset kiri-atas 0, kanan-bawah 10 piksel (95250 EMU). Rust sebelumnya hanya punya sel kiri-atas dan ukuran piksel.
+
+Perbaikan:
+- `Chart::with_bottom_right(cell)` dan `with_bottom_right_offset(cell, x, y)`. `ResolvedChart::bottom_right` menyimpan baris, kolom, dan offset kanan-bawah (1-based, piksel).
+- `xlsx_io::chart_extent` menghitung ukuran chart dari sudut: lebar kolom dalam piksel memakai rumus rust_xlsxwriter (`round(w * 7) + 5`, dan `round(w * 12)` untuk lebar di bawah 1; kolom tanpa lebar 64 piksel), tinggi baris 20 piksel. rust_xlsxwriter mengubah ukuran itu kembali ke sel, sehingga Excel menampilkan persegi yang sama.
+
+Verifikasi (`scratchpad/golden/e2e/anchor_php.php` dan probe Rust sementara, dibuang setelah dipakai):
+- Chart dari E1 ke K16 tanpa offset khusus. Anchor PHP: from (kolom 4, offset 0; baris 0, offset 0), to (kolom 10, 95250; baris 15, 95250). Anchor Rust: sama persis, dan keduanya `twoCellAnchor` tanpa `editAs`.
+- Kolom B lebar 20 dan F lebar 12, sudut sama. Anchor PHP dan Rust sama persis.
+- Tes unit `chart_extent_between_two_corners_matches_excel_columns` dan `bottom_right_cell_is_resolved_with_its_offsets`.
+- Tes Rust: 170 lulus. Clippy: 0 peringatan.
+
+Deviasi dan batas:
+- Hanya chart. Gambar (`oneCellAnchor`) belum diverifikasi ulang terhadap PHP di sesi ini.
+- Rumus piksel mengikuti rust_xlsxwriter, bukan Excel. Untuk lebar yang tidak bulat, pembulatan bisa berbeda satu piksel dari Excel. Pada tes di atas tidak ada kasus seperti itu.
+- Tinggi baris diasumsikan 20 piksel. `SheetSpec` belum punya tinggi baris kustom, jadi tidak ada yang bisa berbeda.

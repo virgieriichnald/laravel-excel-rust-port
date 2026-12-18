@@ -430,7 +430,11 @@ pub fn write_sheet_specs(specs: &[SheetSpec]) -> Result<Vec<u8>, XlsxIoError> {
                     chart.legend().set_position(legend_position(position));
                 }
             }
-            chart.set_width(c.width).set_height(c.height);
+            let (width, height) = match c.bottom_right {
+                Some((row, col, x, y)) => chart_extent(&spec.column_widths, (c.row, c.col, c.offset_x, c.offset_y), (row, col, x, y)),
+                None => (c.width, c.height),
+            };
+            chart.set_width(width).set_height(height);
             sheet.insert_chart_with_offset((c.row - 1) as u32, (c.col - 1) as u16, &chart, c.offset_x, c.offset_y)?;
         }
 
@@ -516,6 +520,29 @@ pub fn write_sheet_specs(specs: &[SheetSpec]) -> Result<Vec<u8>, XlsxIoError> {
         return Ok(bytes);
     }
     add_to_parts(&bytes, &patches)
+}
+
+/// Width and height in pixels between two corners of a chart, `(row, col, offset_x, offset_y)` each, 1-based.
+/// Columns are as wide as rust_xlsxwriter makes them in pixels (§56); rows are 20 pixels. A corner before the
+/// other gives 0.
+fn chart_extent(column_widths: &[(usize, f64)], from: (usize, usize, u32, u32), to: (usize, usize, u32, u32)) -> (u32, u32) {
+    let column_px = |col: usize| -> u64 {
+        match column_widths.iter().rev().find(|(c, _)| *c == col) {
+            Some((_, w)) if *w == 0.0 => 0,
+            Some((_, w)) if *w < 1.0 => (w * 12.0).round() as u64,
+            Some((_, w)) => (w * 7.0).round() as u64 + 5,
+            None => 64,
+        }
+    };
+    let row_px = |_: usize| -> u64 { 20 };
+    let position = |index: usize, offset: u32, size: &dyn Fn(usize) -> u64| -> u64 {
+        (1..index).map(size).sum::<u64>() + u64::from(offset)
+    };
+    let x0 = position(from.1, from.2, &column_px);
+    let x1 = position(to.1, to.2, &column_px);
+    let y0 = position(from.0, from.3, &row_px);
+    let y1 = position(to.0, to.3, &row_px);
+    (x1.saturating_sub(x0) as u32, y1.saturating_sub(y0) as u32)
 }
 
 /// A `rowBreaks` element as PhpSpreadsheet writes it: one `brk` per distinct row, with `max` (the last
@@ -867,6 +894,16 @@ fn data_to_value(d: &Data) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chart_extent_between_two_corners_matches_excel_columns() {
+        // E1 to K16 with the default offsets of 10 pixels: columns E to J are 64 pixels each, rows 20.
+        assert_eq!(chart_extent(&[], (1, 5, 0, 0), (16, 11, 10, 10)), (394, 310));
+        // Column F at width 12 is 12 * 7 + 5 = 89 pixels; B at 20 is 145 pixels (before E, so no effect).
+        assert_eq!(chart_extent(&[(2, 20.0), (6, 12.0)], (1, 5, 0, 0), (16, 11, 10, 10)), (394 - 64 + 89, 310));
+        // A corner before the other gives no size.
+        assert_eq!(chart_extent(&[], (5, 5, 0, 0), (1, 1, 0, 0)), (0, 0));
+    }
 
     #[test]
     fn rich_colours_keep_the_case_of_their_source() {
