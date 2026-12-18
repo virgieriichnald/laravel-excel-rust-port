@@ -526,6 +526,20 @@ mod tests {
     }
 
     #[test]
+    fn hyperlink_longest_url_is_4085_characters() {
+        // The HLINK record is 52 bytes of header plus the UTF-16 URL with its terminator: 8224 bytes at most,
+        // so a 4085-character URL fits and a 4086-character one does not (PORTING-RUST.md §53).
+        let url = |n: usize| format!("https://ok.test/{}", "a".repeat(n - "https://ok.test/".len()));
+        let with = |n: usize| {
+            let mut s = sheet("One", vec![vec![Value::Str("x".into())]]);
+            s.links = vec![CellLink { row: 1, col: 1, url: url(n), tooltip: String::new() }];
+            write_xls(&[s])
+        };
+        assert!(with(4085).is_ok());
+        assert!(with(4086).is_err());
+    }
+
+    #[test]
     fn limits_are_errors() {
         let too_many_rows = sheet("A", vec![Vec::new(); MAX_ROWS + 1]);
         assert!(write_xls(&[too_many_rows]).is_err());

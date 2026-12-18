@@ -1299,7 +1299,7 @@ Tidak dikerjakan karena keputusan pengguna: impor model dan queue (sudah diputus
 
 **Deviasi yang disengaja:**
 - URL non-ASCII. PhpSpreadsheet memecah URL per byte (`Preg::split("''")` tanpa flag `u`), jadi `https://ok.test/café` terbaca kembali sebagai `https://ok.test/cafÃ©`. Rust menulis UTF-16LE yang benar, sehingga terbaca `café`. Ini sengaja tidak meniru kerusakan PHP.
-- URL di atas 8172 byte (8224 dikurangi 52 byte header record) ditolak dengan galat. PHP menulis record yang melebihi batas, yang tidak bisa dibaca Excel. Batas ini tidak diuji terhadap PHP.
+- Panjang URL. Record HLINK berisi 52 byte header dan URL UTF-16 dengan terminator, dan batas record BIFF8 adalah 8224 byte. Jadi URL terpanjang adalah 4085 karakter ASCII. Rust menerima 4085 dan menolak 4086 dengan galat (tes `hyperlink_longest_url_is_4085_characters`). PHP (`xls_hlink_limit.php`) menulis 4086 karakter tanpa galat dan PhpSpreadsheet membacanya utuh. Record 4086 karakter jadi 8226 byte, 2 byte di atas batas. Untuk 4087 karakter PHP juga menulis tanpa galat, tetapi PhpSpreadsheet hanya membaca 4086 karakter. Panjang record PHP untuk 4087 belum diperiksa dengan pemindai BIFF, jadi penyebab pemotongan itu belum dipastikan. Deviasi: Rust lebih ketat satu karakter dari PHP di 4086 dan menolak lebih awal daripada PHP untuk 4087 ke atas.
 - Link `external:` tidak ditangani secara khusus. Karena cabang `external:` di PHP juga tidak pernah tercapai, semuanya ditulis sebagai URL web, sama seperti PHP.
 
 Tidak ada perubahan di jalur XLSX.
@@ -1411,3 +1411,16 @@ Kasus yang tidak direproduksi (tetap `None`, sel tetap teks):
 
 Verifikasi: tes Rust 173 lulus, clippy 0 warning. Verifikasi dilakukan pada fungsi `stringToExcel` PhpSpreadsheet, bukan pada file XLSX, karena nilai yang dibaca dari XLSX dan sel teks sudah diuji di §25 dan §34.
 
+
+## 60. Batas panjang URL hyperlink XLS (verifikasi §53)
+
+Probe: `verification/php/xls_hlink_limit.php` (menulis URL 4000 sampai 4100 karakter dengan PhpSpreadsheet dan membacanya kembali) dan `xls_hlink_limit_read.php` (membaca panjang URL dari file tertentu). Tes Rust `hyperlink_longest_url_is_4085_characters`.
+
+Hasil:
+- PhpSpreadsheet membaca utuh untuk 4000, 4080, 4085, dan 4086 karakter. Untuk 4087 dan 4100 hanya 4086 karakter yang terbaca. Tidak ada galat saat menulis.
+- Rust menulis 4085 karakter dan menolak 4086 dengan galat (batas record 8224 byte, 52 byte header, URL UTF-16 dengan terminator).
+
+Deviasi:
+- Rust lebih ketat satu karakter dari PHP di 4086. Record PHP untuk 4086 karakter berukuran 8226 byte, sehingga melampaui batas BIFF8. Rust tidak menirunya.
+- Penyebab pemotongan di 4087 ke atas belum dipastikan. Pemindai record BIFF belum dijalankan.
+- Verifikasi di Excel belum dilakukan.
