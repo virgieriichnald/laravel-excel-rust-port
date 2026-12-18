@@ -581,8 +581,8 @@ mod tests {
         (11, "<span style=\"color:#000000; font-family:'Calibri'; font-size:11pt\">x</span><span style=\"color:#000000; font-family:'Calibri'; font-size:11pt\"><sup>2</sup></span>"),
         (12, "<span style=\"color:#000000; font-family:'Calibri'; font-size:11pt\">H</span><span style=\"color:#000000; font-family:'Calibri'; font-size:11pt\"><sub>2</sub></span><span style=\"color:#000000; font-family:'Calibri'; font-size:11pt\">O</span>"),
         (13, "<span style=\"color:#FF0000; font-family:'Calibri'; font-size:11pt\">red</span>"),
-        (14, "<span style=\"color:#FF0000; font-family:'Calibri'; font-size:11pt\">named</span>"),
-        (15, "<span style=\"color:#0080FF; font-family:'Calibri'; font-size:11pt\">rgb</span>"),
+        (14, "<span style=\"color:#ff0000; font-family:'Calibri'; font-size:11pt\">named</span>"),
+        (15, "<span style=\"color:#0080ff; font-family:'Calibri'; font-size:11pt\">rgb</span>"),
         (16, "<span style=\"color:#000000; font-family:'Calibri'; font-size:5pt\">big</span>"),
         (17, "<span style=\"color:#000000; font-family:'Arial'; font-size:11pt\">face</span>"),
         (18, "<span style=\"font-weight:bold; font-style:italic; color:#000000; font-family:'Calibri'; font-size:11pt\">both</span>"),
@@ -593,7 +593,7 @@ mod tests {
         (23, "<span style=\"color:#000000; font-family:'Calibri'; font-size:11pt\">lead and trail </span>"),
         (24, "<span style=\"color:#000000; font-family:'Calibri'; font-size:11pt\">sp</span><span style=\"color:#000000; font-family:'Calibri'; font-size:11pt\"> after</span>"),
         (27, "<span style=\"font-weight:bold; color:#000000; font-family:'Calibri'; font-size:11pt\">x</span><span style=\"font-weight:bold; color:#000000; font-family:'Calibri'; font-size:11pt\">y</span>"),
-        (28, "<span style=\"font-weight:bold; color:#00FF00; font-family:'Calibri'; font-size:11pt\">g</span><span style=\"color:#00FF00; font-family:'Calibri'; font-size:11pt\"> n</span>"),
+        (28, "<span style=\"font-weight:bold; color:#00ff00; font-family:'Calibri'; font-size:11pt\">g</span><span style=\"color:#00ff00; font-family:'Calibri'; font-size:11pt\"> n</span>"),
         (29, "<span style=\"color:#000000; font-family:'Calibri'; font-size:11pt\">line1 line2</span>"),
         (30, "<span style=\"color:#000000; font-family:'Calibri'; font-size:11pt\">head</span>"),
         (31, "<span style=\"color:#000000; font-family:'Calibri'; font-size:11pt\">item</span>"),
@@ -612,11 +612,10 @@ mod tests {
         let spec = SheetSpec { title: "Sheet1".into(), grid, rich, ..Default::default() };
         let bytes = write_sheet_specs(&[spec]).unwrap();
         let sheets = read_xlsx_rich_html(&bytes).unwrap();
-        // Colour hex case is compared without case: PhpSpreadsheet keeps the case of the source
-        // colour (`#00ff00`, `red` as `ff0000`), but a Rust colour is a number. Documented in PORTING-RUST.md.
+        // Exact, colour case included: the case of each colour is the source's (§54).
         for (row, want) in PHP_READER_OF_RUST_FILE {
             let got = sheets[0].as_ref().unwrap().get(&(*row, 1)).cloned().unwrap_or_default();
-            assert_eq!(got.to_ascii_lowercase(), want.to_ascii_lowercase(), "row {row}");
+            assert_eq!(got, *want, "row {row}");
         }
         // Cells without rich text are absent from the map (the caller escapes the plain value).
         for row in 1..=31usize {

@@ -869,7 +869,7 @@ Temuan dan perbaikan:
 - Klaim "0 selisih" pada tahap rich text sebelumnya tidak menangkap ini, karena perbandingannya tidak mencakup run tanpa format. Tabel acuan tes `rust_written_rich_cells_read_like_phpspreadsheet` sudah saya ganti dengan keluaran PHP terbaru, dan tes memakai perbandingan tanpa membedakan huruf besar-kecil hex.
 
 Deviasi yang tetap ada:
-- Huruf besar-kecil hex warna pada string CSS `toHtml`: PHP mempertahankan penulisan sumber (`#00ff00` tetap huruf kecil; nama `red` dan `rgb(...)` memakai huruf kecil), Rust menyimpan warna sebagai angka dan menulis huruf besar. Warna yang tampil sama. Tiga baris terdampak: kasus 12, 13, dan 26 (1-based indeks kasus di `cases.txt`).
+- (Ditutup di §54) Huruf besar-kecil hex warna pada string CSS `toHtml`: PHP mempertahankan penulisan sumber (`#00ff00` tetap huruf kecil; nama `red` dan `rgb(...)` memakai huruf kecil), Rust menyimpan warna sebagai angka dan menulis huruf besar. Warna yang tampil sama. Tiga baris terdampak: kasus 12, 13, dan 26 (1-based indeks kasus di `cases.txt`).
 
 ## 33. Daftar pekerjaan yang tersisa
 
@@ -877,7 +877,7 @@ Urutan dikerjakan dari atas. Tanda `[butuh keputusan]` berarti menunggu jawaban 
 
 1. **Verifikasi deviasi lama** dengan probe PHP: tahun dua digit pada tanggal, `Int` di atas 2^53, URL relatif, link pada sel kosong, URL di atas 2080 karakter, dan prefix `internal:`, `mailto:`, `file://`.
 2. **Verifikasi deviasi §31–32:** break `0` dan `1048576`, rentang print area terbalik, lebih dari 1023 break. Password kosong hanya bisa diuji di Excel, jadi tetap ditandai belum diuji.
-3. **Huruf besar-kecil hex warna pada `toHtml`:** simpan penulisan asli warna agar cocok dengan PHP. Opsional.
+3. ~~**Huruf besar-kecil hex warna pada `toHtml`:** simpan penulisan asli warna agar cocok dengan PHP. Opsional.~~ Selesai di §54.
 4. ~~Sheet protection: `unprotectRange`~~ (dihapus: bukan fitur Laravel-Excel, lihat §35).
 5. ~~Export HTML~~ (selesai, §35). ~~Impor HTML~~ (selesai, §36).
 6. **Export ODS:** writer dan readback PhpSpreadsheet.
@@ -1205,7 +1205,7 @@ Tidak dikerjakan dan ditandai terbuka:
 
 Belum diverifikasi atau belum diperbaiki (dibawa ke siklus berikutnya):
 - Break halaman `0` dan `1048576`, dan lebih dari 1023 break (§32).
-- Huruf besar-kecil hex warna pada `toHtml` (§32).
+- ~~Huruf besar-kecil hex warna pada `toHtml` (§32).~~ Selesai di §54.
 - Tahun dua digit pada tanggal, heuristik `date_parse` (§34).
 - `Int` di atas 2^53 (§34). Butuh patch XML karena `rust_xlsxwriter` hanya menerima `f64`.
 - Drawing dengan `oneCellAnchor` (PHP) dan chart dengan ukuran bottom-right anchor (§41–42).
@@ -1280,7 +1280,6 @@ Dikerjakan di siklus ini tetapi dengan deviasi yang tetap:
 - **Scatter.** Sama dengan PHP pada jenis, grouping, legend, judul, dan label series. Rust juga menulis numCache, yang tidak ditulis PhpSpreadsheet, dan sheet dirujuk sebagai `Sales!` bukan `'Sales'!`. Keduanya merujuk sel yang sama.
 
 Belum dikerjakan:
-- **Huruf besar-kecil hex warna pada `toHtml`** (§32). Rust menulis warna XLSX sebagai angka dengan huruf besar. Nilai warnanya sama, tetapi string CSS berbeda dalam huruf besar-kecil. Memperbaikinya butuh penulisan warna yang mempertahankan kasus di `styles.xml`, dan rust_xlsxwriter tidak mendukungnya.
 - **`Int` di atas 2^53** (§34). Rust menulis angka sebagai `f64`, sehingga bilangan bulat di atas 2^53 kehilangan presisi. Belum diuji terhadap PHP.
 - **Anchor drawing `oneCellAnchor`, dan ukuran chart dengan bottom-right cell.** PHP memakai `oneCellAnchor` dan `setBottomRightPosition`, sedangkan Rust memakai `twoCellAnchor` dengan ukuran piksel. Perlu patch XML pada drawing dan chart.
 - **Chart `bubble` dan kombinasi.** rust_xlsxwriter tidak menyediakannya.
@@ -1304,3 +1303,24 @@ Tidak dikerjakan karena keputusan pengguna: impor model dan queue (sudah diputus
 - Link `external:` tidak ditangani secara khusus. Karena cabang `external:` di PHP juga tidak pernah tercapai, semuanya ditulis sebagai URL web, sama seperti PHP.
 
 Tidak ada perubahan di jalur XLSX.
+
+## 54. Huruf besar-kecil warna pada rich text XLSX
+
+Penyebab: HTML diubah ke run lewat `html_to_runs`, dan warna disimpan sebagai `u32`, jadi kasus hurufnya hilang. rust_xlsxwriter menulis warna run sebagai `FF` dan enam digit huruf besar.
+
+PhpSpreadsheet menyimpan warna sebagai string dari sumbernya (`Helper\Html`): `#...` dipotong `#` dan kasusnya tetap, nama dari `COLOUR_MAP` huruf kecil, `rgb(...)` lewat `dechex` jadi huruf kecil. Writer menulis `ff` dan digit itu apa adanya. Dibuktikan dengan `Helper\Html::toRichTextObject` dan `Xlsx` (`php_rich_colour.xlsx`), SST berisi `ffFF0000` (dari `#FF0000`), `ffff0000` (dari `red`), `ff0080ff` (dari `rgb`), `ffff00aa` (dari `#ff00aa`). Warna default tetap `FF000000` di kedua pihak.
+
+Perbaikan:
+- `RichRun::colour_text`: enam digit warna seperti yang disimpan PhpSpreadsheet. Diisi di `build_text_run` hanya jika valid.
+- `xlsx_io::patch_rich_colour_case`: setelah `save_to_buffer`, setiap `<color rgb="FFxxxxxx"/>` pada `xl/sharedStrings.xml` diganti `ff` + `colour_text`, menurut urutan run. Sel rich dipetakan ke indeks SST lewat `t="s"` di `sheetN.xml`. Jika jumlah warna tidak cocok dengan run, string dibiarkan.
+- `rewrite_parts`: pembungkus zip umum. `add_to_parts` (rowBreaks, §50) memakai fungsi yang sama.
+
+Verifikasi:
+- `RichTextReader::toHtml` (Laravel) pada file yang ditulis Rust dengan 28 kasus HTML. Keluaran PHP diambil sebagai acuan dan dipakai sebagai tabel acuan tes `rust_written_rich_cells_read_like_phpspreadsheet`. Tes sekarang membandingkan persis, termasuk huruf warna. Hasil Rust sama dengan PHP untuk semua baris.
+- Tabel acuan lama diisi dari keluaran Rust yang sebelumnya huruf besar, jadi tidak mencerminkan PHP. Tabel sekarang diganti seluruhnya dengan keluaran PHP.
+- Tes unit `rich_colours_keep_the_case_of_their_source` (xlsx_io) mengunci `ff00Ff00`, `ffff0000`, dan `FF000000` untuk run tanpa warna.
+- Tes Rust: 167 lulus. Clippy: 0 peringatan.
+
+Deviasi yang tersisa:
+- Dua sel dengan rich text sama secara isi tetapi beda kasus warna (`#FF0000` dan `#ff0000`) menjadi satu entri SST, karena rust_xlsxwriter mendedupe berdasarkan XML yang sudah ditulis dengan huruf besar. Entri pertama yang menentukan kasusnya, sehingga sel kedua bisa berbeda dari PHP. Belum diuji terhadap PHP; tidak ada cara mengubah kunci dedupe dari luar crate.
+- Warna dari sumber selain HTML (API `RichRun` langsung tanpa `colour_text`) tetap huruf besar.

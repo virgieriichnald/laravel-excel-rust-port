@@ -21,6 +21,9 @@ pub struct RichRun {
     pub subscript: bool,
     /// `0xRRGGBB`.
     pub color: Option<u32>,
+    /// The colour as PhpSpreadsheet keeps it from the source: six hex digits, in the case they were written
+    /// (`FF0000` from `#FF0000`, `ff0000` from `red`). Written to the XLSX as `ff` + these digits (§54).
+    pub colour_text: Option<String>,
     pub size: Option<f64>,
     pub name: Option<String>,
 }
@@ -368,10 +371,9 @@ impl Builder {
         if php_trim(&self.string_data).is_empty() {
             return; // not flushed: the spaces join the next run
         }
-        let color = truthy(&self.font.color).and_then(|c| {
-            // PHP: Color('ff' . $color). Only six-digit colours are representable here.
-            if c.len() == 6 { u32::from_str_radix(c, 16).ok() } else { None }
-        });
+        let colour_text = truthy(&self.font.color).filter(|c| c.len() == 6 && c.bytes().all(|b| b.is_ascii_hexdigit())).map(str::to_string);
+        // PHP: Color('ff' . $color). Only six-digit colours are representable here.
+        let color = colour_text.as_deref().and_then(|c| u32::from_str_radix(c, 16).ok());
         // Font::setSize: the (float) cast, and any value that is not above 0 becomes 10.
         let size = truthy(&self.font.size).map(|v| {
             let size = php_float(v);
@@ -386,6 +388,7 @@ impl Builder {
             superscript: self.superscript,
             subscript: self.subscript,
             color,
+            colour_text,
             size,
             name: truthy(&self.font.face).map(str::to_string),
         });

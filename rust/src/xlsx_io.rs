@@ -501,6 +501,7 @@ pub fn write_sheet_specs(specs: &[SheetSpec]) -> Result<Vec<u8>, XlsxIoError> {
         }
     }
     let bytes = workbook.save_to_buffer()?;
+    let bytes = patch_rich_colour_case(&bytes, specs)?;
     // Page breaks are written here, not by `set_page_breaks`: that drops a break at row 0 and rejects rows
     // PHP accepts (PORTING-RUST.md §50).
     let mut patches = Vec::new();
@@ -537,15 +538,12 @@ fn row_breaks_xml(rows: &[usize], max: Option<usize>) -> String {
     xml
 }
 
-/// Inserts each element into its part of the package, before the first element that the schema orders after
-/// `rowBreaks` (or before `</worksheet>`).
-fn add_to_parts(bytes: &[u8], patches: &[(String, String)]) -> Result<Vec<u8>, XlsxIoError> {
+/// `edit(name, xml)` gives the new text of a part, or `None` to keep it.
+type PartEdit<'a> = dyn Fn(&str, &str) -> Result<Option<String>, XlsxIoError> + 'a;
+
+/// Rewrites the parts of a package with `edit`.
+fn rewrite_parts(bytes: &[u8], edit: &PartEdit<'_>) -> Result<Vec<u8>, XlsxIoError> {
     use std::io::{Read, Write};
-    const AFTER: [&str; 13] = [
-        "<colBreaks", "<customProperties", "<cellWatches", "<ignoredErrors", "<smartTags", "<drawing",
-        "<legacyDrawing", "<legacyDrawingHF", "<picture", "<oleObjects", "<controls", "<webPublishItems",
-        "<tableParts",
-    ];
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(|e| XlsxIoError::Read(e.to_string()))?;
     let mut out = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
     let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
@@ -554,24 +552,165 @@ fn add_to_parts(bytes: &[u8], patches: &[(String, String)]) -> Result<Vec<u8>, X
         let name = file.name().map_err(|e| XlsxIoError::Read(e.to_string()))?.to_string();
         let mut data = Vec::new();
         file.read_to_end(&mut data).map_err(|e| XlsxIoError::Read(e.to_string()))?;
-        if let Some((_, element)) = patches.iter().find(|(part, _)| *part == name) {
-            let xml = String::from_utf8(data).map_err(|e| XlsxIoError::Read(e.to_string()))?;
-            let at = AFTER
-                .iter()
-                .filter_map(|tag| xml.find(tag))
-                .min()
-                .or_else(|| xml.rfind("</worksheet>"))
-                .ok_or_else(|| XlsxIoError::Read(format!("no end of worksheet in {name}")))?;
-            let mut patched = String::with_capacity(xml.len() + element.len());
-            patched.push_str(&xml[..at]);
-            patched.push_str(element);
-            patched.push_str(&xml[at..]);
-            data = patched.into_bytes();
+        if name.ends_with(".xml") {
+            let xml = String::from_utf8(data.clone()).map_err(|e| XlsxIoError::Read(e.to_string()))?;
+            if let Some(new) = edit(&name, &xml)? {
+                data = new.into_bytes();
+            }
         }
         out.start_file(name, options).map_err(|e| XlsxIoError::Read(e.to_string()))?;
         out.write_all(&data).map_err(|e| XlsxIoError::Read(e.to_string()))?;
     }
     Ok(out.finish().map_err(|e| XlsxIoError::Read(e.to_string()))?.into_inner())
+}
+
+/// Inserts each element into its part of the package, before the first element that the schema orders after
+/// `rowBreaks` (or before `</worksheet>`).
+fn add_to_parts(bytes: &[u8], patches: &[(String, String)]) -> Result<Vec<u8>, XlsxIoError> {
+    const AFTER: [&str; 13] = [
+        "<colBreaks", "<customProperties", "<cellWatches", "<ignoredErrors", "<smartTags", "<drawing",
+        "<legacyDrawing", "<legacyDrawingHF", "<picture", "<oleObjects", "<controls", "<webPublishItems",
+        "<tableParts",
+    ];
+    rewrite_parts(bytes, &|name, xml| {
+        let Some((_, element)) = patches.iter().find(|(part, _)| part == name) else {
+            return Ok(None);
+        };
+        let at = AFTER
+            .iter()
+            .filter_map(|tag| xml.find(tag))
+            .min()
+            .or_else(|| xml.rfind("</worksheet>"))
+            .ok_or_else(|| XlsxIoError::Read(format!("no end of worksheet in {name}")))?;
+        Ok(Some(format!("{}{}{}", &xml[..at], element, &xml[at..])))
+    })
+}
+
+/// rust_xlsxwriter writes every rich text colour as `FF` and six digits in uppercase. PhpSpreadsheet writes
+/// `ff` and the digits as the source had them (`ff0000` from `red`, `FF0000` from `#FF0000`), so the XLSX
+/// of the same HTML differs in case (PORTING-RUST.md §54). The colours of each shared string are rewritten
+/// to match its runs in order. When two cells with different colour case share one shared string, the first
+/// cell decides.
+fn patch_rich_colour_case(bytes: &[u8], specs: &[SheetSpec]) -> Result<Vec<u8>, XlsxIoError> {
+    let mut wanted: HashMap<usize, Vec<Option<String>>> = HashMap::new();
+    for (i, spec) in specs.iter().enumerate() {
+        if !spec.rich.iter().any(|r| r.runs.iter().any(|run| run.colour_text.is_some())) {
+            continue;
+        }
+        let cells = shared_string_cells(bytes, &format!("xl/worksheets/sheet{}.xml", i + 1))?;
+        for rich in &spec.rich {
+            if rich.runs.iter().all(|run| run.colour_text.is_none()) {
+                continue;
+            }
+            if let Some(&index) = cells.get(&(rich.row, rich.col)) {
+                wanted
+                    .entry(index)
+                    .or_insert_with(|| rich.runs.iter().map(|run| run.colour_text.clone()).collect());
+            }
+        }
+    }
+    if wanted.is_empty() {
+        return Ok(bytes.to_vec());
+    }
+    rewrite_parts(bytes, &|name, xml| {
+        if name != "xl/sharedStrings.xml" {
+            return Ok(None);
+        }
+        Ok(Some(recolour_shared_strings(xml, &wanted)))
+    })
+}
+
+/// The shared string index of each cell of a sheet part, by 1-based `(row, column)`.
+fn shared_string_cells(bytes: &[u8], part: &str) -> Result<HashMap<(usize, usize), usize>, XlsxIoError> {
+    use quick_xml::events::Event;
+    use quick_xml::Reader;
+    use std::io::Read;
+    let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|e| XlsxIoError::Read(e.to_string()))?;
+    let mut xml = String::new();
+    match archive.by_name(part) {
+        Ok(mut file) => {
+            file.read_to_string(&mut xml).map_err(|e| XlsxIoError::Read(e.to_string()))?;
+        }
+        Err(_) => return Ok(HashMap::new()),
+    }
+    let mut reader = Reader::from_str(&xml);
+    let mut out = HashMap::new();
+    let mut current: Option<(usize, usize)> = None;
+    let mut in_value = false;
+    loop {
+        match reader.read_event().map_err(|e| XlsxIoError::Read(e.to_string()))? {
+            Event::Start(e) | Event::Empty(e) if e.local_name().as_ref() == "c" => {
+                let is_shared = e.attributes().flatten().any(|a| a.key.as_ref() == "t" && a.value.as_ref() == "s");
+                let cell = e.attributes().flatten().find(|a| a.key.as_ref() == "r").and_then(|a| {
+                    crate::column_ref::parse_cell(a.value.as_ref())
+                });
+                current = if is_shared { cell } else { None };
+            }
+            Event::Start(e) if e.local_name().as_ref() == "v" => in_value = current.is_some(),
+            Event::Text(t) if in_value => {
+                // A shared string index is a plain number, so it needs no unescaping.
+                let text: &str = t.as_ref();
+                if let (Some(cell), Ok(index)) = (current, text.trim().parse::<usize>()) {
+                    out.insert(cell, index);
+                }
+                in_value = false;
+            }
+            Event::End(e) if e.local_name().as_ref() == "c" => current = None,
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    Ok(out)
+}
+
+/// Rewrites the colours of the shared strings in `wanted`, run by run. A shared string whose number of colours
+/// does not match its runs is left as it is.
+fn recolour_shared_strings(xml: &str, wanted: &HashMap<usize, Vec<Option<String>>>) -> String {
+    const OPEN: &str = "<si>";
+    const CLOSE: &str = "</si>";
+    let mut out = String::with_capacity(xml.len());
+    let mut rest = xml;
+    let mut index = 0usize;
+    while let Some(start) = rest.find(OPEN) {
+        let Some(len) = rest[start..].find(CLOSE) else { break };
+        let end = start + len + CLOSE.len();
+        out.push_str(&rest[..start]);
+        let item = &rest[start..end];
+        match wanted.get(&index) {
+            Some(colours) => out.push_str(&recolour_item(item, colours)),
+            None => out.push_str(item),
+        }
+        rest = &rest[end..];
+        index += 1;
+    }
+    out.push_str(rest);
+    out
+}
+
+/// One `<si>`: its `<color rgb="FFRRGGBB"/>` elements, in run order, get `ff` and the source digits.
+fn recolour_item(item: &str, colours: &[Option<String>]) -> String {
+    const TAG: &str = "<color rgb=\"";
+    let count = item.matches(TAG).count();
+    if count != colours.len() {
+        return item.to_string();
+    }
+    let mut out = String::with_capacity(item.len());
+    let mut rest = item;
+    let mut run = 0usize;
+    while let Some(at) = rest.find(TAG) {
+        let value_start = at + TAG.len();
+        let Some(close) = rest[value_start..].find('"') else { break };
+        let value_end = value_start + close;
+        out.push_str(&rest[..value_start]);
+        match (&colours[run], rest[value_start..value_end].len()) {
+            (Some(text), 8) => out.push_str(&format!("ff{text}")),
+            _ => out.push_str(&rest[value_start..value_end]),
+        }
+        rest = &rest[value_end..];
+        run += 1;
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Writes plain sheets `(title, grid)` with no column formats, widths or freeze pane.
@@ -728,6 +867,36 @@ fn data_to_value(d: &Data) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rich_colours_keep_the_case_of_their_source() {
+        use crate::rich_text::RichRun;
+        let run = |text: &str, colour: Option<&str>| RichRun {
+            text: text.into(),
+            color: colour.and_then(|c| u32::from_str_radix(c, 16).ok()),
+            colour_text: colour.map(str::to_string),
+            ..Default::default()
+        };
+        let spec = SheetSpec {
+            title: "S".into(),
+            grid: vec![vec![Value::Str("x".into())], vec![Value::Str("y".into())]],
+            rich: vec![
+                CellRich { row: 1, col: 1, runs: vec![run("ab", Some("00Ff00")), run("cd", None)] },
+                CellRich { row: 2, col: 1, runs: vec![run("ef", Some("ff0000"))] },
+            ],
+            ..Default::default()
+        };
+        let bytes = write_sheet_specs(&[spec]).unwrap();
+        let sst = {
+            let mut zip = zip::ZipArchive::new(std::io::Cursor::new(&bytes)).unwrap();
+            let mut xml = String::new();
+            std::io::Read::read_to_string(&mut zip.by_name("xl/sharedStrings.xml").unwrap(), &mut xml).unwrap();
+            xml
+        };
+        assert!(sst.contains("<color rgb=\"ff00Ff00\"/>"), "{sst}");
+        assert!(sst.contains("<color rgb=\"FF000000\"/>"), "a run without a source colour keeps the default: {sst}");
+        assert!(sst.contains("<color rgb=\"ffff0000\"/>"), "{sst}");
+    }
 
     #[test]
     fn xlsx_roundtrip() {
