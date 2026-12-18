@@ -1334,7 +1334,7 @@ Perbaikan: `export::build_sheet` mengubah `Value::Int` di atas batas menjadi `Va
 Verifikasi (`scratchpad/golden/e2e/bigint_read.php`): lima nilai (`9007199254740993`, `9007199254740992`, `-9007199254740993`, `1234567890123456789`, `999999999999999`) ditulis PHP dan Rust sebagai XLSX dan XLS, lalu dibaca PhpSpreadsheet. Tipe dan nilai identik untuk keempat file. Empat nilai pertama terbaca sebagai string dengan digit lengkap, dan nilai terakhir sebagai angka.
 
 Deviasi:
-- Impor angka dari file luar (verifikasi lewat agen, `bigint_import_probe.php`). PhpSpreadsheet membaca integer XLSX `1234567890123456` dan `9007199254740993` sebagai int persis (`Xlsx.php`: `is_numeric` lalu `+= 0`, tanpa batas 15 digit). Rust tidak mengubah angka menjadi teks pada impor. calamine 0.40 membaca `<v>` XLSX selalu sebagai `f64` (`cells_reader.rs:865-867`), lalu `value.rs` mengubah nilai bulat di bawah 2^53 menjadi Int. Akibatnya `9007199254740993` menjadi Float `9007199254740992`, sedangkan PHP menghasilkan int persis. Ini deviasi tetap: presisi hilang di calamine sebelum kode Rust melihat nilainya. Perbaikan butuh pembacaan teks `<v>` mentah di `xlsx_io.rs`, belum dikerjakan. XLS: keduanya menyimpan `f64`, jadi `9007199254740993` dibulatkan ke `9007199254740992` oleh PHP dan Rust. Untuk `1234567890123456`, PHP membaca Float dan Rust membaca Int dengan nilai sama; tipenya beda, nilainya sama.
+- ~~Impor angka XLSX di atas 2^53.~~ Selesai di §62. XLS tetap: keduanya menyimpan `f64`, jadi `9007199254740993` dibulatkan ke `9007199254740992` oleh PHP dan Rust. Untuk `1234567890123456`, PHP membaca Float dan Rust membaca Int dengan nilai sama; tipenya beda, nilainya sama.
 
 ## 56. Chart dengan sel kanan-bawah
 
@@ -1437,3 +1437,18 @@ Verifikasi:
 - Tes Rust: 175 lulus. Clippy: 0 peringatan.
 
 Deviasi yang tersisa: tidak ada. Rich text dengan warna yang sama persis tetap berbagi satu entri, sama seperti PHP.
+
+## 62. Impor bilangan bulat XLSX di atas 2^53
+
+calamine 0.40 membaca setiap `<v>` XLSX sebagai `f64` (`cells_reader.rs:865-867`), jadi `9007199254740993` sudah kehilangan satu digit sebelum kode Rust melihatnya. PhpSpreadsheet (`Reader\Xlsx`) memeriksa `is_numeric` lalu `+= 0`, sehingga integer yang muat di int64 tetap int persis.
+
+Perbaikan (`xlsx_io::apply_big_integers`): setelah grid sebuah sheet dibangun, sel angka (tanpa `t`, atau `t="n"`) dibaca ulang teks `<v>`-nya (`numeric_text_cells`). Jika teks itu bilangan bulat dengan nilai absolut di atas 2^53 dan muat di i64, dan sel di grid berupa `Float`, sel diganti `Int`. Di bawah 2^53 hasilnya sudah benar dari calamine dan tidak disentuh. Sheet dipetakan ke `xl/worksheets/sheet{N}.xml` menurut urutan sheet, pola yang sama dengan §54.
+
+Verifikasi:
+- File `bigint_probe.xlsx` yang ditulis PHP (`bigint_import_probe.php`): A1 `1234567890123456` dan A2 `9007199254740993` dibaca PhpSpreadsheet sebagai `integer` persis. Rust membacanya sebagai `Int(1234567890123456)` dan `Int(9007199254740993)`.
+- Tes `integers_above_2_53_are_read_exactly_like_phpspreadsheet`: teks `9007199254740993` diganti di XML, impor menghasilkan `Int`, dan `1.5` tetap `Float`.
+- Tes Rust: 176 lulus. Clippy: 0 peringatan.
+
+Deviasi:
+- Pemetaan sheet memakai urutan `sheetN.xml`, bukan relasi di `workbook.xml`. Benar untuk file dari Excel, PhpSpreadsheet, dan rust_xlsxwriter, tetapi file dengan urutan part yang tidak biasa bisa salah petak. Dicatat sebagai batasan.
+- XLS tidak diubah: format itu menyimpan `f64`, jadi presisi di atas 2^53 hilang di file itu sendiri.

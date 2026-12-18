@@ -877,7 +877,7 @@ pub fn read_xlsx_sheets_with_links(bytes: &[u8]) -> Result<(Sheets, Vec<Vec<Cell
     let names = wb.sheet_names();
     let mut out = Vec::new();
     let mut links_out = Vec::new();
-    for name in names {
+    for (sheet_no, name) in names.into_iter().enumerate() {
         let links = wb
             // A malformed link must not fail the import of the data: such links are read as none.
             .hyperlinks_by_sheet_name(&name)
@@ -896,6 +896,7 @@ pub fn read_xlsx_sheets_with_links(bytes: &[u8]) -> Result<(Sheets, Vec<Vec<Cell
             .map_err(|e| XlsxIoError::Read(e.to_string()))?;
         let mut grid = range_grid(&range);
         place_formulas(&mut wb, &name, &mut grid);
+        apply_big_integers(bytes, &format!("xl/worksheets/sheet{}.xml", sheet_no + 1), &mut grid);
         out.push((name, grid));
     }
     Ok((out, links_out))
@@ -942,6 +943,73 @@ fn range_grid(range: &Range<Data>) -> Vec<Vec<Value>> {
         grid.push(line);
     }
     grid
+}
+
+/// Integers above 2^53 are not exact as `f64`, which calamine reads every XLSX number as. PhpSpreadsheet reads
+/// such a cell's text as an int (`Reader\Xlsx`: `is_numeric`, then `+= 0`), so the exact integer is put back
+/// here for the numeric cells of a sheet part, when it fits in an i64 (PORTING-RUST.md §55).
+fn apply_big_integers(bytes: &[u8], part: &str, grid: &mut [Vec<Value>]) {
+    let Ok(cells) = numeric_text_cells(bytes, part) else {
+        return;
+    };
+    for ((row, col), text) in cells {
+        let Ok(int) = text.parse::<i64>() else {
+            continue;
+        };
+        if int.unsigned_abs() < 1u64 << 53 {
+            continue;
+        }
+        let Some(Value::Float(_)) = grid.get(row - 1).and_then(|line| line.get(col - 1)) else {
+            continue;
+        };
+        grid[row - 1][col - 1] = Value::Int(int);
+    }
+}
+
+/// The raw `<v>` text of each numeric cell (no `t` attribute or `t="n"`) of a sheet part, by 1-based `(row, col)`.
+fn numeric_text_cells(bytes: &[u8], part: &str) -> Result<HashMap<(usize, usize), String>, XlsxIoError> {
+    use quick_xml::events::Event;
+    use quick_xml::Reader;
+    use std::io::Read;
+    let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|e| XlsxIoError::Read(e.to_string()))?;
+    let mut xml = String::new();
+    match archive.by_name(part) {
+        Ok(mut file) => {
+            file.read_to_string(&mut xml).map_err(|e| XlsxIoError::Read(e.to_string()))?;
+        }
+        Err(_) => return Ok(HashMap::new()),
+    }
+    let mut reader = Reader::from_str(&xml);
+    let mut out = HashMap::new();
+    let mut current: Option<(usize, usize)> = None;
+    let mut in_value = false;
+    loop {
+        match reader.read_event().map_err(|e| XlsxIoError::Read(e.to_string()))? {
+            Event::Start(e) | Event::Empty(e) if e.local_name().as_ref() == "c" => {
+                let numeric = e
+                    .attributes()
+                    .flatten()
+                    .find(|a| a.key.as_ref() == "t")
+                    .is_none_or(|a| a.value.as_ref() == "n");
+                let cell = e.attributes().flatten().find(|a| a.key.as_ref() == "r").and_then(|a| {
+                    crate::column_ref::parse_cell(a.value.as_ref())
+                });
+                current = if numeric { cell } else { None };
+            }
+            Event::Start(e) if e.local_name().as_ref() == "v" => in_value = current.is_some(),
+            Event::Text(t) if in_value => {
+                let text: &str = t.as_ref();
+                if let Some(cell) = current {
+                    out.insert(cell, text.trim().to_string());
+                }
+                in_value = false;
+            }
+            Event::End(e) if e.local_name().as_ref() == "c" => current = None,
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    Ok(out)
 }
 
 /// Reads an XLS workbook (BIFF8) into sheets, as XLSX is read: values, and formula text for formula cells.
@@ -1024,6 +1092,21 @@ mod tests {
         assert!(sst.contains("<color rgb=\"ff00Ff00\"/>"), "{sst}");
         assert!(sst.contains("<color rgb=\"FF000000\"/>"), "a run without a source colour keeps the default: {sst}");
         assert!(sst.contains("<color rgb=\"ffff0000\"/>"), "{sst}");
+    }
+
+    #[test]
+    fn integers_above_2_53_are_read_exactly_like_phpspreadsheet() {
+        // PhpSpreadsheet reads a numeric cell's text as an int, so 9007199254740993 stays exact (§55).
+        let grid = vec![vec![Value::Float(9_007_199_254_740_994.0)], vec![Value::Float(1.5)]];
+        let bytes = write_sheets(&[("S".to_string(), grid)]).unwrap();
+        let edited = rewrite_parts(&bytes, &|name, xml| {
+            Ok(if name == "xl/worksheets/sheet1.xml" { Some(xml.replace("9007199254740994", "9007199254740993")) } else { None })
+        })
+        .unwrap();
+        let (sheets, _) = read_xlsx_sheets_with_links(&edited).unwrap();
+        let grid = &sheets[0].1;
+        assert_eq!(grid[0][0], Value::Int(9_007_199_254_740_993));
+        assert_eq!(grid[1][0], Value::Float(1.5), "a non-integer stays a float");
     }
 
     #[test]
