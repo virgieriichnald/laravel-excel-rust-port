@@ -37,10 +37,13 @@ pub trait ToModel: Import {
 
 /// Imports one sheet into models. Returns how many models were persisted.
 ///
-/// Events: the reader's lifecycle events, then one `AfterBatch` after each batch is persisted, with the
-/// batch's first sheet row. A batch with no models is not persisted, but its `AfterBatch` is still raised.
-/// Note that the reader's `AfterSheet` and `AfterImport` come before the `AfterBatch` events here, whereas
-/// Laravel interleaves them (§49).
+/// Events, in Laravel's order (PORTING-RUST.md §57): `BeforeImport`, `BeforeSheet`, one `AfterBatch` after each
+/// batch is persisted (with the batch's first sheet row), `AfterSheet`, `AfterImport`. A batch with no models is
+/// not persisted, but its `AfterBatch` is still raised. A failure raises `ImportFailed`.
+///
+/// The import runs in two phases. The rows are read and validated first, with no model saved, so a validation
+/// failure saves nothing even when `transaction` does not roll back (PHP rolls back the whole import). The
+/// batches are then saved from those rows, in the transaction.
 pub fn import_models<T: ToModel>(
     format: Format,
     bytes: &[u8],
@@ -48,27 +51,40 @@ pub fn import_models<T: ToModel>(
     import: &T,
     on_event: &mut dyn FnMut(ImportEvent),
 ) -> Result<usize, ImportError> {
-    let mut sheets = import_workbook_with_events(format, bytes, &[(sheet, import as &dyn Import)], on_event)?;
+    // Phase 1: the reader's events up to the sheet's start. `AfterSheet` and `AfterImport` wait for phase 2.
+    let mut sheets = {
+        let mut forward = |event: ImportEvent| match event {
+            ImportEvent::AfterSheet(_) | ImportEvent::AfterChunk(_) | ImportEvent::AfterImport => {}
+            other => on_event(other),
+        };
+        import_workbook_with_events(format, bytes, &[(sheet, import as &dyn Import)], &mut forward)?
+    };
     let rows = sheets.pop().unwrap_or_default();
     let batch_size = import.batch_size().max(1);
+
+    // Phase 2: save the batches, each followed by its `AfterBatch`.
     let mut stored = 0;
-    import
-        .transaction(&mut || {
-            stored = 0;
-            for batch in rows.chunks(batch_size) {
-                let mut models = Vec::new();
-                for row in batch {
-                    models.extend(import.model(row.cells.clone()));
-                }
-                if !models.is_empty() {
-                    stored += models.len();
-                    import.persist(models)?;
-                }
-                on_event(ImportEvent::AfterBatch(batch[0].number));
+    let saved = import.transaction(&mut || {
+        stored = 0;
+        for batch in rows.chunks(batch_size) {
+            let mut models = Vec::new();
+            for row in batch {
+                models.extend(import.model(row.cells.clone()));
             }
-            Ok(())
-        })
-        .map_err(ImportError::Persist)?;
+            if !models.is_empty() {
+                stored += models.len();
+                import.persist(models)?;
+            }
+            on_event(ImportEvent::AfterBatch(batch[0].number));
+        }
+        Ok(())
+    });
+    if let Err(message) = saved {
+        on_event(ImportEvent::ImportFailed(message.clone()));
+        return Err(ImportError::Persist(message));
+    }
+    on_event(ImportEvent::AfterSheet(0));
+    on_event(ImportEvent::AfterImport);
     Ok(stored)
 }
 
@@ -155,6 +171,17 @@ mod tests {
     }
 
     #[test]
+    fn events_run_in_laravel_order_with_batches_before_after_sheet() {
+        let items = Items::new(2);
+        let mut all = Vec::new();
+        import_models(Format::Csv, CSV, SheetKey::Index(0), &items, &mut |e| all.push(format!("{e:?}"))).unwrap();
+        assert_eq!(
+            all,
+            vec!["BeforeImport", "BeforeSheet(0)", "AfterBatch(2)", "AfterBatch(4)", "AfterBatch(6)", "AfterSheet(0)", "AfterImport"]
+        );
+    }
+
+    #[test]
     fn batches_follow_rows_and_skipped_rows_still_count() {
         let items = Items::new(2);
         let mut events = Vec::new();
@@ -178,6 +205,18 @@ mod tests {
         assert!(matches!(err, ImportError::Persist(ref m) if m == "database said no"));
         assert!(*items.rolled_back.borrow());
         assert!(items.saved.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_failed_save_raises_import_failed_after_the_batches_before_it() {
+        // Batches of 2 rows; the save of the second batch fails (PHP: AfterBatch(2), then ImportFailed).
+        let mut items = Items::new(2);
+        items.fail_at = Some(1);
+        let mut all = Vec::new();
+        let _ = import_models(Format::Csv, CSV, SheetKey::Index(0), &items, &mut |e| all.push(format!("{e:?}")));
+        assert_eq!(all[..3], ["BeforeImport", "BeforeSheet(0)", "AfterBatch(2)"]);
+        assert!(all[3].starts_with("ImportFailed"), "{all:?}");
+        assert_eq!(all.len(), 4, "no AfterSheet or AfterImport after a failure: {all:?}");
     }
 
     #[test]

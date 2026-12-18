@@ -60,6 +60,11 @@ class ModelImportProbe implements ToModel, WithHeadingRow, WithBatchInserts, Wit
     {
         return [
             AfterBatch::class => fn ($e) => self::$events[] = ['AfterBatch', $e->getStartRow()],
+            \Maatwebsite\Excel\Events\BeforeImport::class => fn ($e) => self::$events[] = ['BeforeImport'],
+            \Maatwebsite\Excel\Events\BeforeSheet::class => fn ($e) => self::$events[] = ['BeforeSheet'],
+            \Maatwebsite\Excel\Events\AfterSheet::class => fn ($e) => self::$events[] = ['AfterSheet'],
+            \Maatwebsite\Excel\Events\AfterImport::class => fn ($e) => self::$events[] = ['AfterImport'],
+            \Maatwebsite\Excel\Events\ImportFailed::class => fn ($e) => self::$events[] = ['ImportFailed'],
         ];
     }
 }

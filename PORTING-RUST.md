@@ -1247,7 +1247,7 @@ Verifikasi kegagalan (PHP):
 Tes Rust: `model_import::tests` (4 tes: batch dan baris yang dilewati, rollback saat gagal menyimpan, validasi yang tidak menyimpan apa pun, dan default `transaction` yang tidak membatalkan batch yang sudah tersimpan).
 
 Deviasi yang tetap:
-- **Urutan event.** Rust mengeluarkan `AfterSheet` dan `AfterImport` sebelum `AfterBatch`, karena pembacaan selesai dulu lalu batch disimpan. Laravel menyisipkan `AfterBatch` di antara `BeforeSheet` dan `AfterSheet`.
+- ~~**Urutan event.**~~ Selesai di §57: `AfterBatch` sekarang muncul sebelum `AfterSheet`, seperti Laravel.
 - **Yang tidak diport dari `ModelImporter`:** `WithUpserts`, `WithUpsertColumns`, `WithSkipDuplicates`, `PersistRelations` (cascade), `SkipsOnError`, `rememberRowNumber`, dan `WithColumns` untuk model. Hanya `ToModel`, `WithBatchInserts`, `WithValidation` (lewat `Import::rules`), dan `SkipsEmptyRows` yang ikut lewat pembacaan.
 - **`AfterBatch` memakai nomor baris pertama batch.** Ini cocok dengan PHP pada ketiga skenario.
 - **Default `transaction` tidak melakukan apa-apa.** Pengguna yang tidak menimpanya mendapat hasil yang berbeda dari Laravel saat gagal menyimpan. Tes `default_transaction_keeps_batches_that_were_saved` mendokumentasikan hal ini.
@@ -1283,7 +1283,7 @@ Belum dikerjakan:
 - ~~**`Int` di atas 2^53** (§34).~~ Selesai di §55.
 - ~~**Anchor drawing `oneCellAnchor`, dan ukuran chart dengan bottom-right cell.**~~ Chart: selesai di §56. Gambar (`oneCellAnchor`) belum diverifikasi ulang terhadap PHP.
 - **Chart `bubble` dan kombinasi.** rust_xlsxwriter tidak menyediakannya.
-- **Event `AfterBatch` terhadap `AfterSheet`** (§49). Urutan event tetap berbeda dari Laravel.
+- ~~**Event `AfterBatch` terhadap `AfterSheet`** (§49).~~ Selesai di §57.
 - **Tanggal dua digit tahun.** PhpSpreadsheet memakai `DateValue::fromString2` dan `date_parse` bawaan. Perilaku Rust belum diuji terhadap PHP.
 - **Verifikasi Excel.** Nilai cache formula dan hyperlink XLS belum dibuka di Excel, hanya di LibreOffice dan PhpSpreadsheet.
 
@@ -1354,3 +1354,25 @@ Deviasi dan batas:
 - Hanya chart. Gambar (`oneCellAnchor`) belum diverifikasi ulang terhadap PHP di sesi ini.
 - Rumus piksel mengikuti rust_xlsxwriter, bukan Excel. Untuk lebar yang tidak bulat, pembulatan bisa berbeda satu piksel dari Excel. Pada tes di atas tidak ada kasus seperti itu.
 - Tinggi baris diasumsikan 20 piksel. `SheetSpec` belum punya tinggi baris kustom, jadi tidak ada yang bisa berbeda.
+
+## 57. Urutan event `AfterBatch` pada impor model
+
+Laravel mem-flush `ModelImporter` di tengah pembacaan sheet, jadi `AfterBatch` muncul sebelum `AfterSheet` dan `AfterImport`. Sebelumnya Rust membaca semua baris dulu, lalu menyimpan batch, sehingga `AfterBatch` muncul setelah `AfterImport` (§49).
+
+Perbaikan: `model_import::import_models` sekarang dua tahap.
+- Tahap 1 membaca dan memvalidasi semua baris lewat `import_workbook_with_events`. Event yang diteruskan hanya `BeforeImport`, `BeforeSheet`, dan `ImportFailed`. `AfterSheet`, `AfterChunk`, dan `AfterImport` ditahan. Tidak ada model yang disimpan di tahap ini.
+- Tahap 2 menyimpan batch di dalam `transaction`. Setiap batch diikuti `AfterBatch` dengan baris pertamanya. Setelah itu baru `AfterSheet` dan `AfterImport`.
+- Jika menyimpan gagal, `ImportFailed` dikeluarkan dan tidak ada `AfterSheet`/`AfterImport`. Sebelumnya event ini tidak dikeluarkan untuk kegagalan simpan.
+
+Dua tahap dipilih supaya validasi yang gagal tidak menyisakan batch tersimpan, bahkan jika `transaction` tidak melakukan rollback (default-nya no-op). Tanpa ini, validasi di tengah sheet akan menyimpan batch sebelumnya. PHP membungkus seluruh impor dalam transaksi, jadi hasilnya tetap kosong.
+
+Verifikasi (`scratchpad/golden/e2e/tests/ModelImportTest.php`, probe mencatat semua event, `MODEL_BATCH=2`):
+- `model_input.csv` tanpa kegagalan. PHP: `BeforeImport, BeforeSheet, AfterBatch 2, 4, 6, 8, AfterSheet, AfterImport`. Rust (tes sementara, dibuang setelah dipakai): urutan yang sama persis.
+- `MODEL_BOGUS=1` (simpan gagal di baris `c`). PHP: `BeforeImport, BeforeSheet, AfterBatch 2, ImportFailed`, tabel kosong (rollback). Rust: tes `a_failed_save_raises_import_failed_after_the_batches_before_it` mengunci urutan yang sama; hasil simpan dan rollback diuji di tes `a_failed_batch_rolls_back_the_batches_before_it`.
+- Tes `events_run_in_laravel_order_with_batches_before_after_sheet` mengunci urutan lengkap pada CSV lima baris.
+
+Tes Rust: 172 lulus. Clippy: 0 peringatan.
+
+Deviasi yang tersisa:
+- Model import membaca sheet sebagai satu window. Jika `chunk_size` diberikan, PHP membuat `AfterChunk` per chunk, dan Rust tidak mengirim per-chunk pada impor model. `ToModel` belum punya chunking, jadi ini belum dibandingkan.
+- Model disimpan setelah seluruh sheet dibaca. Untuk file besar, memori untuk baris dua kali lipat dibanding streaming. Ini biaya dari validasi-dulu.
