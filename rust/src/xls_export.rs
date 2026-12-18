@@ -1,6 +1,6 @@
 //! XLS export (`Excel::XLS`): a BIFF8 workbook stream in an OLE2 compound file, laid out as PhpSpreadsheet's
 //! `Writer\Xls` does (record order, COLINFO widths in 1/256 character, SST continued every 8224 bytes).
-//! Values only: cell styles, formulas, links, comments and drawings are not written (PORTING-RUST.md §44).
+//! Values and formulas: cell styles, links, comments and drawings are not written (PORTING-RUST.md §44, §47).
 
 use crate::value::Value;
 use std::collections::HashMap;
@@ -30,6 +30,7 @@ const WINDOW2: u16 = 0x023E;
 const NUMBER: u16 = 0x0203;
 const BOOLERR: u16 = 0x0205;
 const LABELSST: u16 = 0x00FD;
+const FORMULA: u16 = 0x0006;
 
 /// The width PhpSpreadsheet gives a column of the Calibri 11 default font.
 const DEFAULT_COL_WIDTH: f64 = 9.140_625;
@@ -161,6 +162,10 @@ fn sheet_body(sheet: &XlsSheet, sst: &mut Sst) -> Result<Vec<u8>, String> {
                 Value::Int(i) => number(&mut out, row16, col16, *i as f64)?,
                 Value::Float(f) => number(&mut out, row16, col16, *f)?,
                 Value::Str(s) => {
+                    if let Some(tokens) = formula_tokens(s) {
+                        formula(&mut out, row16, col16, &tokens);
+                        continue;
+                    }
                     if utf16_len(s) > MAX_CHARS {
                         return Err(format!("a cell has more than {} characters", MAX_CHARS));
                     }
@@ -177,6 +182,29 @@ fn sheet_body(sheet: &XlsSheet, sst: &mut Sst) -> Result<Vec<u8>, String> {
     }
     record(&mut out, EOF, &[]);
     Ok(out)
+}
+
+/// The ptg tokens of a formula cell (text starting with `=`), or `None` when the cell is not a formula or
+/// the formula cannot be encoded: such a formula is written as its text.
+fn formula_tokens(text: &str) -> Option<Vec<u8>> {
+    let body = crate::ods_export::formula_body(text)?;
+    let tokens = crate::xls_formula::encode(body).ok()?;
+    // The FORMULA record's fixed part is 22 bytes.
+    (tokens.len() + 22 <= MAX_RECORD).then_some(tokens)
+}
+
+/// A FORMULA record. The cached result is 0, as nothing is calculated when the file is written.
+fn formula(out: &mut Vec<u8>, row: u16, col: u16, tokens: &[u8]) {
+    let mut data = Vec::with_capacity(22 + tokens.len());
+    data.extend_from_slice(&row.to_le_bytes());
+    data.extend_from_slice(&col.to_le_bytes());
+    data.extend_from_slice(&CELL_XF.to_le_bytes());
+    data.extend_from_slice(&0f64.to_le_bytes());
+    data.extend_from_slice(&0x0003u16.to_le_bytes()); // option flags, as PhpSpreadsheet writes them
+    data.extend_from_slice(&0u32.to_le_bytes());
+    data.extend_from_slice(&(tokens.len() as u16).to_le_bytes());
+    data.extend_from_slice(tokens);
+    record(out, FORMULA, &data);
 }
 
 fn number(out: &mut Vec<u8>, row: u16, col: u16, value: f64) -> Result<(), String> {
@@ -272,7 +300,7 @@ fn short_string(text: &str) -> Vec<u8> {
 }
 
 /// The option flags and the characters of a string: Latin-1 bytes when every character fits, else UTF-16LE.
-fn encode(text: &str) -> (u8, Vec<u8>) {
+pub(crate) fn encode(text: &str) -> (u8, Vec<u8>) {
     if text.chars().all(|c| (c as u32) < 256) {
         (0, text.chars().map(|c| c as u8).collect())
     } else {
@@ -422,6 +450,27 @@ mod tests {
         assert_eq!(range.get_value((1, 0)), Some(&Data::Float(2.5)));
         assert_eq!(range.get_value((1, 1)), Some(&Data::String("€ tab\there".into())));
         assert_eq!(book.worksheet_range("Second").unwrap().get_value((0, 0)), Some(&Data::String("a".into())));
+    }
+
+    #[test]
+    fn formulas_are_written_as_formula_records_and_read_back_as_text() {
+        use calamine::{Data, Reader, Xls};
+        let grid = vec![
+            vec![Value::Int(3), Value::Str("=A1*2".into()), Value::Str("=SUM(A1:B1)".into())],
+            vec![Value::Str("=Sheet1!A1".into()), Value::Str("=NOSUCH(1)".into()), Value::Str("=\"€\"&A1".into())],
+        ];
+        let bytes = write_xls(&[sheet("F", grid)]).unwrap();
+        // The encodable formulas are FORMULA records; the others keep their text as a string cell.
+        let mut book: Xls<_> = Xls::new(Cursor::new(bytes.clone())).unwrap();
+        let formulas = book.worksheet_formula("F").unwrap();
+        assert_eq!(formulas.get_value((0, 1)), Some(&"A1*2".to_string()));
+        assert_eq!(formulas.get_value((0, 2)), Some(&"SUM(A1:B1)".to_string()));
+        assert_eq!(formulas.get_value((1, 2)), Some(&"\"€\"&A1".to_string()));
+        let values = book.worksheet_range("F").unwrap();
+        assert_eq!(values.get_value((1, 0)), Some(&Data::String("=Sheet1!A1".into())));
+        assert_eq!(values.get_value((1, 1)), Some(&Data::String("=NOSUCH(1)".into())));
+        // The cached result of a formula record is 0: nothing is calculated when the file is written.
+        assert_eq!(values.get_value((0, 1)), Some(&Data::Float(0.0)));
     }
 
     #[test]

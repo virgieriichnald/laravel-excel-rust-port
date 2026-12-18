@@ -27,6 +27,8 @@ pub mod translit;
 pub mod validation;
 pub mod value;
 pub mod xls_export;
+mod xls_formula;
+mod xls_functions;
 pub mod xlsx_io;
 pub mod ods_import;
 

@@ -1127,7 +1127,7 @@ Yang ditemukan dan diperbaiki selama verifikasi:
 - Aturan null longgar Laravel (lihat §45) ikut berlaku. Sebelum itu, Rust menulis `0`, `false`, dan `""` sebagai sel, sedangkan Laravel tidak menulisnya.
 
 Deviasi:
-- **Formula ditulis sebagai teks.** PhpSpreadsheet menulis formula dengan ptg BIFF8, dan itu belum diport. Sel `=B2*2` terbaca sebagai string `=B2*2` di Rust dan sebagai formula di PHP. Ini satu-satunya selisih pada uji ini.
+- **Formula ditulis sebagai teks** (diperbarui di §47: formula yang bisa di-encode sekarang ditulis sebagai ptg BIFF8). Sel `=B2*2` terbaca sebagai string `=B2*2` di Rust dan sebagai formula di PHP. Ini satu-satunya selisih pada uji ini.
 - **Gaya, format angka, border, warna, freeze pane, page setup, link, komentar, gambar, dan chart tidak ditulis.** Hanya nilai dan lebar kolom.
 - **Impor XLS belum ada.** `Format::Xls` di impor memberi `FormatNotSupported("xls")`, sama seperti PDF.
 - **Batas BIFF8** (65536 baris, 256 kolom, 32767 karakter per sel, angka NAN/INF) menghasilkan error. Perilaku PHP pada kasus ini belum diuji.
@@ -1170,3 +1170,21 @@ Deviasi:
 - Komentar dan gambar di file XLS tidak dibaca. Itu sejalan dengan impor XLSX yang juga tidak membacanya.
 
 Tes Rust: `xls_round_trip_reads_values_and_rejects_other_files` (round-trip dari export ke pembaca dan penolakan file bukan XLS).
+
+## 47. Formula BIFF8 untuk ekspor XLS
+
+Hasil: formula di ekspor XLS sekarang ditulis sebagai record FORMULA (0x0006) dengan token ptg, bukan sebagai teks. Encoder ada di `xls_formula.rs`. Tabel fungsi dibuat otomatis dari `Writer\Xls\Parser.php` (252 fungsi, `xls_functions.rs`) dengan skrip, supaya ID dan jumlah argumennya tidak diketik ulang.
+
+Yang didukung: referensi sel dan rentang di sheet yang sama (`$` menjadi bit relatif), angka (`ptgInt` untuk bilangan bulat 0..65535, `ptgNum` untuk yang lain), string sampai 255 karakter (`""` menjadi `"`), TRUE/FALSE, error literal (`#N/A`, `#DIV/0!`, dan lainnya), operator aritmetika, `&`, perbandingan, `%`, tanda kurung (`ptgParen`), dan fungsi dari tabel. Argumen tetap diperiksa jumlahnya, dan fungsi dengan argumen variabel memakai `ptgFuncVarV`.
+
+Yang tidak didukung dan tetap ditulis sebagai teks: referensi lintas sheet (`Sheet1!A1`), nama yang didefinisikan, fungsi di luar tabel, kolom di luar IV, formula yang membuat record lebih dari 8224 byte, dan karakter lain seperti `;`. Ini deviasi yang disengaja, bukan diam-diam: PhpSpreadsheet menulis formula ini sebagai ptg lintas sheet dengan tabel EXTERNSHEET, dan itu belum diport.
+
+Presedensi operator mengikuti Excel, bukan grammar PHP: negasi unary mengikat lebih kuat daripada `^` (`-2^2` = 4), `^` lebih kuat daripada `*` dan `/`, dan `^` tidak sejajar dengan `+` dan `-` seperti di PHP. Grammar PHP juga keliru untuk `-A1+1` (negasi memakan sisa ekspresi), jadi Rust tidak meniru bagian itu.
+
+Nilai hasil (cache) ditulis 0, karena ekspor tidak menghitung formula. Pembaca yang memakai nilai cache akan melihat 0 sampai formula dihitung ulang. Verifikasi bagaimana Excel dan LibreOffice membukanya belum dilakukan.
+
+Verifikasi, dua arah, dengan PhpSpreadsheet (`formulas.txt`, 24 formula):
+- File yang ditulis PhpSpreadsheet dan file yang ditulis Rust dibaca ulang dengan `IOFactory::load`. 21 dari 24 formula sama persis. Tiga selisih ada di sisi PHP: `=(1+2)%` terbaca `=(1+2)` (PHP menghilangkan `%` setelah tanda kurung), `=1.5+2E3` terbaca `=1.5+2` (PHP memotong `E3`), dan `=TRUE` terbaca `="x"`. Tiga-tiganya benar di file Rust.
+- Nilai hitung file Rust dengan mesin formula PhpSpreadsheet sesuai dengan perilaku Excel untuk formula tanpa referensi melingkar, misalnya `(1+2)%` = 0,03, `2^3^2` = 64 (kiri ke kanan), `ROUND(1.5,0)` = 2, `LEN("a""b")` = 3, `A1/B1-C1` = #DIV/0!. Formula di A1:A3 mengarah ke dirinya sendiri, jadi hasil untuk yang bergantung padanya tidak bermakna.
+
+Tes Rust: `xls_formula::tests` (9 kasus: byte ptg untuk referensi, rentang, fungsi tetap dan variabel, string, boolean, error, persen, presedensi, dan kasus yang harus error) dan `formulas_are_written_as_formula_records_and_read_back_as_text` (round-trip lewat calamine: formula yang di-encode terbaca sebagai `=...`, yang tidak di-encode tetap sebagai teks).
