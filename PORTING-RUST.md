@@ -1376,3 +1376,15 @@ Tes Rust: 172 lulus. Clippy: 0 peringatan.
 Deviasi yang tersisa:
 - Model import membaca sheet sebagai satu window. Jika `chunk_size` diberikan, PHP membuat `AfterChunk` per chunk, dan Rust tidak mengirim per-chunk pada impor model. `ToModel` belum punya chunking, jadi ini belum dibandingkan.
 - Model disimpan setelah seluruh sheet dibaca. Untuk file besar, memori untuk baris dua kali lipat dibanding streaming. Ini biaya dari validasi-dulu.
+
+## 58. Anchor gambar (`oneCellAnchor`)
+
+PhpSpreadsheet menulis gambar tanpa sel kanan-bawah sebagai `xdr:oneCellAnchor` dengan `xdr:from` dan `xdr:ext`. rust_xlsxwriter menulis `xdr:twoCellAnchor editAs="oneCell"` dengan `from` dan `to`. Sebelum butir ini, bentuk ini belum dibandingkan.
+
+Verifikasi (`e2e/tests/DrawingExportTest.php` dan probe Rust sementara yang dibuang setelahnya): tiga gambar 64×64 piksel, `B2` lebar 40 dengan offset (5, 3), `D5` ukuran asli, `F1` tinggi 24.
+- Posisi awal dan ukuran sama di kedua file. Readback PhpSpreadsheet: `B2` (5, 3, 40×40), `D5` (0, 0, 64×64), `F1` (0, 0, 24×24) pada PHP dan Rust.
+- Di XML, `to` dari Rust dihitung rust_xlsxwriter dari piksel. Contoh: `B2` dari kolom 1 offset 47625 sampai kolom 1 offset 428625 (40 piksel), baris 1 offset 28575 sampai baris 3 offset 28575 (dua baris 20 piksel, 40 piksel). Ukuran sama dengan `ext` PHP (381000 EMU).
+
+Deviasi yang tersisa:
+- Elemen anchor berbeda: `oneCellAnchor` di PHP, `twoCellAnchor editAs="oneCell"` di Rust. Keduanya menampilkan gambar di tempat dan ukuran yang sama. `editAs="oneCell"` berarti gambar ikut pindah dengan sel tetapi tidak mengubah ukurannya, jadi di Excel perilakunya hampir sama dengan `oneCellAnchor`. Belum diuji di Excel.
+- Urutan gambar dalam file. PHP mengikuti urutan pemanggilan (B2, D5, F1). rust_xlsxwriter menyimpan gambar dalam `BTreeMap` berkunci baris, jadi urutannya F1, B2, D5. Readback tetap berisi ketiga gambar dengan geometri yang sama.
