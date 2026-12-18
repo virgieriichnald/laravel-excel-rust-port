@@ -1035,3 +1035,29 @@ Verifikasi formula: file dengan formula di dua sheet, formula teks (`="a"&"b"`),
 Biaya: formula dibaca dengan membaca ulang sheet XML, jadi impor XLSX membaca sheet dua kali. Belum diukur kecepatannya.
 
 Hasil: tes Rust 132 lulus, clippy 0 warning.
+
+## 41. Drawing (`WithDrawings`): gambar di sheet XLSX
+
+Hasil: `Export::drawings()` mengembalikan `drawing::Drawing` (path file gambar, koordinat sel, offset dalam piksel, lebar dan tinggi). Hanya XLSX yang menulisnya, seperti PhpSpreadsheet yang tidak menulis drawing di HTML dan CSV.
+
+Aturan ukuran, mengikuti `BaseDrawing::setWidth`/`setHeight` dengan `resizeProportional` (default):
+- hanya lebar: tinggi mengikuti rasio piksel gambar;
+- hanya tinggi: lebar mengikuti rasio piksel gambar;
+- keduanya: dipakai apa adanya;
+- tidak ada: ukuran piksel gambar.
+
+Di PhpSpreadsheet, hasil `setWidth` lalu `setHeight` bergantung urutan pemanggilan. Rust tidak punya urutan, jadi kasus dua ukuran diisi memakai nilai yang diberikan.
+
+Ukuran dihitung dari piksel mentah gambar. `rust_xlsxwriter` secara default menskalakan menurut DPI file (`96/dpi`), jadi skala dihitung ulang agar ukuran akhir sama dengan PhpSpreadsheet. Tanpa koreksi ini, gambar 40 px menjadi 53 px.
+
+Verifikasi (gambar 64×64 piksel; `B2` lebar 40 dengan offset 5,3; `D5` ukuran asli; `F1` tinggi 24):
+- Laravel `WithDrawings` menulis file; PhpSpreadsheet membaca koordinat, offset, lebar, dan tinggi: `[B2,5,3,40,40]`, `[D5,0,0,64,64]`, `[F1,0,0,24,24]`.
+- Rust menulis tiga gambar yang sama; PhpSpreadsheet membacanya dengan hasil yang sama. Urutan elemen berbeda: `rust_xlsxwriter` mengurutkan gambar menurut baris, Laravel menurut urutan penambahan. Excel tidak memperhatikan urutan ini.
+- Tes Rust: gambar tertulis dengan `xl/drawings/drawing1.xml` dan `xl/media/image1.png`; file gambar tidak ada dan koordinat tidak valid menghasilkan error.
+
+Deviasi:
+- **Jenis anchor.** PhpSpreadsheet menulis `oneCellAnchor`. `rust_xlsxwriter` menulis `twoCellAnchor editAs="oneCell"`. Perilakunya di Excel sama, yaitu pindah tanpa mengubah ukuran, tetapi XML-nya berbeda.
+- Gambar dibaca dari file lokal saja. Path URL tidak didukung.
+- Dua ukuran yang diisi dipakai apa adanya, tidak mengikuti urutan pemanggilan PhpSpreadsheet.
+
+Yang belum: chart (`WithCharts`).

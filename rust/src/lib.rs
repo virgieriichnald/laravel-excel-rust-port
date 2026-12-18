@@ -6,6 +6,7 @@
 //! PHP 8.3 + maatwebsite/excel 4.x; see PORTING-RUST.md for the status and deviations.
 
 pub mod colour;
+pub mod drawing;
 pub mod column;
 pub mod column_ref;
 pub mod csv_io;

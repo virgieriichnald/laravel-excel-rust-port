@@ -31,6 +31,10 @@ pub enum ExportError {
     InvalidColumn(String),
     /// A freeze pane that is not a valid cell reference such as `'A2'`.
     InvalidFreezePane(String),
+    /// A drawing's coordinates are not a cell (e.g. `"A0"`).
+    InvalidDrawingCoordinates(String),
+    /// A drawing's image file does not exist.
+    DrawingFileNotFound(String),
     /// A print area that is not `A1:B2` (one range, two cell references, no `$`, ordered).
     InvalidPrintArea(String),
     /// A `WithPageBreaks` row that Excel cannot hold (must be below 1048576).
@@ -125,6 +129,11 @@ pub trait Export {
 
     /// `WithStyles`: `(range, style)` pairs, in order. A range is `"A1"`, `"A1:B2"` or a row number.
     fn styles(&self) -> Vec<(String, crate::style::CellStyle)> {
+        Vec::new()
+    }
+
+    /// `WithDrawings`: images on the sheet (XLSX only).
+    fn drawings(&self) -> Vec<crate::drawing::Drawing> {
         Vec::new()
     }
 
@@ -398,7 +407,25 @@ pub fn export_workbook_with_events(
                 }
                 let (protection, page_breaks, print_area) = sheet_settings(*sheet)?;
                 let parts = build_sheet(*sheet)?;
+                let mut drawings = Vec::new();
+                for d in sheet.drawings() {
+                    let (row, col) = crate::column_ref::parse_cell(&d.coordinates)
+                        .ok_or_else(|| ExportError::InvalidDrawingCoordinates(d.coordinates.clone()))?;
+                    if !std::path::Path::new(&d.path).is_file() {
+                        return Err(ExportError::DrawingFileNotFound(d.path.clone()));
+                    }
+                    drawings.push(xlsx_io::DrawingSpec {
+                        row,
+                        col,
+                        path: d.path,
+                        offset_x: d.offset_x,
+                        offset_y: d.offset_y,
+                        width: d.width,
+                        height: d.height,
+                    });
+                }
                 specs.push(xlsx_io::SheetSpec {
+                    drawings,
                     protection,
                     page_breaks,
                     print_area,

@@ -2,7 +2,7 @@ use crate::style::{CellStyle, StyleRange};
 use crate::value::Value;
 use calamine::{open_workbook_from_rs, Data, Reader, Xlsx};
 use crate::rich_text::RichRun;
-use rust_xlsxwriter::{Color, Format, FormatScript, FormatUnderline, Note, ProtectionOptions, Workbook, XlsxError};
+use rust_xlsxwriter::{Color, Format, FormatScript, FormatUnderline, Image, Note, ProtectionOptions, Workbook, XlsxError};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::io::Cursor;
@@ -46,6 +46,20 @@ pub struct SheetSpec {
     pub rich: Vec<CellRich>,
     /// `Commentable` columns: a note on each cell.
     pub comments: Vec<CellComment>,
+    /// `WithDrawings`: images on the sheet.
+    pub drawings: Vec<DrawingSpec>,
+}
+
+/// An image anchored to a cell (1-based row and column), with its offset and size in pixels.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DrawingSpec {
+    pub row: usize,
+    pub col: usize,
+    pub path: String,
+    pub offset_x: u32,
+    pub offset_y: u32,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
 }
 
 /// A cell note (1-based row and column). The author defaults to `Author`, as in PhpSpreadsheet.
@@ -324,6 +338,31 @@ pub fn write_sheet_specs(specs: &[SheetSpec]) -> Result<Vec<u8>, XlsxIoError> {
             let (r0, c0) = ((rich.row - 1) as u32, (rich.col - 1) as u16);
             let cell_format = format_at(r0, c0).map(|f| f.into_owned()).unwrap_or_else(Format::new);
             sheet.write_rich_string_with_format(r0, c0, &parts, &cell_format)?;
+        }
+
+        // Drawings: images anchored to their cell, with the pixel offset and size PhpSpreadsheet gives.
+        for d in &spec.drawings {
+            let image = Image::new(&d.path)?;
+            // PhpSpreadsheet sizes an image in its pixels, ignoring the file's DPI. `width()` and
+            // `height()` are those pixels, so the sizes are kept exact by scaling for the DPI.
+            let (raw_w, raw_h) = (image.width(), image.height());
+            let (dpi_w, dpi_h) = (image.width_dpi(), image.height_dpi());
+            // One given side keeps the aspect ratio of the pixels, as PhpSpreadsheet's setWidth/setHeight do
+            // with resizeProportional; no side given keeps the pixel size.
+            let (width, height) = match (d.width, d.height) {
+                (Some(w), Some(h)) => (w as f64, h as f64),
+                (Some(w), None) if raw_w > 0.0 => (w as f64, (raw_h * w as f64 / raw_w).round()),
+                (None, Some(h)) if raw_h > 0.0 => ((raw_w * h as f64 / raw_h).round(), h as f64),
+                _ => (raw_w, raw_h),
+            };
+            let image = if raw_w > 0.0 && raw_h > 0.0 {
+                image
+                    .set_scale_width(width * dpi_w / (96.0 * raw_w))
+                    .set_scale_height(height * dpi_h / (96.0 * raw_h))
+            } else {
+                image
+            };
+            sheet.insert_image_with_offset((d.row - 1) as u32, (d.col - 1) as u16, &image, d.offset_x, d.offset_y)?;
         }
 
         // Comments: notes on the cells of commentable columns.
@@ -627,6 +666,64 @@ mod tests {
         assert_eq!(sheets.len(), 2);
         assert_ne!(sheets[0].0, sheets[1].0);
         assert!(sheets[1].0.chars().count() <= 31);
+    }
+
+    #[test]
+    fn drawings_are_written_with_their_anchor_and_size() {
+        use crate::drawing::Drawing;
+        struct WithImages;
+        impl crate::export::Export for WithImages {
+            fn rows(&self) -> Vec<Vec<Value>> {
+                vec![vec![Value::Str("Name".into())]]
+            }
+            fn drawings(&self) -> Vec<Drawing> {
+                vec![
+                    Drawing { path: image_path(), coordinates: "B2".into(), offset_x: 5, offset_y: 3, width: Some(40), height: None },
+                    Drawing { path: image_path(), coordinates: "D5".into(), offset_x: 0, offset_y: 0, width: None, height: Some(24) },
+                ]
+            }
+        }
+        let bytes = crate::export::export_bytes(&WithImages, crate::export::Format::Xlsx).unwrap();
+        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+        let mut drawing = String::new();
+        std::io::Read::read_to_string(&mut zip.by_name("xl/drawings/drawing1.xml").unwrap(), &mut drawing).unwrap();
+        assert_eq!(drawing.matches("<xdr:pic>").count(), 2);
+        assert!(zip.by_name("xl/media/image1.png").is_ok());
+    }
+
+    #[test]
+    fn drawing_on_a_missing_file_or_bad_cell_is_an_error() {
+        use crate::drawing::Drawing;
+        struct Missing;
+        impl crate::export::Export for Missing {
+            fn rows(&self) -> Vec<Vec<Value>> {
+                vec![vec![Value::Int(1)]]
+            }
+            fn drawings(&self) -> Vec<Drawing> {
+                vec![Drawing { path: "no/such/file.png".into(), coordinates: "A1".into(), offset_x: 0, offset_y: 0, width: None, height: None }]
+            }
+        }
+        assert!(matches!(
+            crate::export::export_bytes(&Missing, crate::export::Format::Xlsx),
+            Err(crate::export::ExportError::DrawingFileNotFound(_))
+        ));
+        struct BadCell;
+        impl crate::export::Export for BadCell {
+            fn rows(&self) -> Vec<Vec<Value>> {
+                vec![vec![Value::Int(1)]]
+            }
+            fn drawings(&self) -> Vec<Drawing> {
+                vec![Drawing { path: image_path(), coordinates: "A0".into(), offset_x: 0, offset_y: 0, width: None, height: None }]
+            }
+        }
+        assert!(matches!(
+            crate::export::export_bytes(&BadCell, crate::export::Format::Xlsx),
+            Err(crate::export::ExportError::InvalidDrawingCoordinates(_))
+        ));
+    }
+
+    fn image_path() -> String {
+        concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/pixel.png").to_string()
     }
 
     #[test]
