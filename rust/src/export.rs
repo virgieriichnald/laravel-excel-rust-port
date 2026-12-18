@@ -37,6 +37,10 @@ pub enum ExportError {
     InvalidDrawingCoordinates(String),
     /// A drawing's image file does not exist.
     DrawingFileNotFound(String),
+    /// A picture in an XLS export is neither PNG nor JPEG; PhpSpreadsheet would convert it, Rust does not (§66).
+    PictureFormatInXls(String),
+    /// A picture in an XLS export starts or ends in a zero-width column, so it has no anchor (§66).
+    XlsAnchor(String),
     /// A chart's top-left cell is not a cell (e.g. `"A0"`).
     InvalidChartPosition(String),
     /// A chart series' range is not a cell or a cell range (e.g. `"B2:"`).
@@ -424,6 +428,7 @@ pub fn export_workbook_with_events(
                 }
                 let parts = build_sheet(*sheet)?;
                 let cell_styles = crate::xlsx_io::cell_styles_of(&parts.grid, &styles);
+                let pictures = xls_pictures(sheet.drawings(), &column_widths)?;
                 xls_sheets.push(crate::xls_export::XlsSheet {
                     title: sheet.title().unwrap_or_default(),
                     grid: parts.grid,
@@ -435,6 +440,7 @@ pub fn export_workbook_with_events(
                     protection,
                     page_breaks,
                     print_area,
+                    pictures,
                 });
                 on_event(ExportEvent::AfterSheet(i));
             }
@@ -579,6 +585,30 @@ fn write_grid_csv(grid: &[Vec<Value>], opts: crate::csv_io::CsvOptions) -> Resul
         wtr.flush()?;
     }
     Ok(buf)
+}
+
+/// The pictures of an XLS sheet: each file is read and must be PNG or JPEG. Its size is the one the XLSX
+/// writer gives it (`xlsx_io::drawing_pixel_size`), and its anchor is PhpSpreadsheet's (`xls_escher::anchor`).
+fn xls_pictures(
+    drawings: Vec<crate::drawing::Drawing>,
+    column_widths: &[(usize, f64)],
+) -> Result<Vec<crate::xls_escher::Picture>, ExportError> {
+    let widths: std::collections::HashMap<usize, f64> = column_widths.iter().copied().collect();
+    let mut out = Vec::with_capacity(drawings.len());
+    for d in drawings {
+        let (row, col) = crate::column_ref::parse_cell(&d.coordinates)
+            .ok_or_else(|| ExportError::InvalidDrawingCoordinates(d.coordinates.clone()))?;
+        if !std::path::Path::new(&d.path).is_file() {
+            return Err(ExportError::DrawingFileNotFound(d.path.clone()));
+        }
+        let data = std::fs::read(&d.path).map_err(|_| ExportError::DrawingFileNotFound(d.path.clone()))?;
+        let blip = crate::xls_escher::blip_of(&data).ok_or_else(|| ExportError::PictureFormatInXls(d.path.clone()))?;
+        let (width, height) = crate::xlsx_io::drawing_pixel_size(&d.path, d.width, d.height)?;
+        let anchor = crate::xls_escher::anchor(&widths, (row, col), (d.offset_x, d.offset_y), (width, height))
+            .map_err(ExportError::XlsAnchor)?;
+        out.push(crate::xls_escher::Picture { blip, data, anchor });
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

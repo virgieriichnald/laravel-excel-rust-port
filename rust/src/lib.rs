@@ -27,6 +27,7 @@ pub mod style;
 pub mod translit;
 pub mod validation;
 pub mod value;
+pub mod xls_escher;
 pub mod xls_export;
 pub mod xls_styles;
 mod xls_formula;

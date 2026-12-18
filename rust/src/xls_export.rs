@@ -1,11 +1,12 @@
 //! XLS export (`Excel::XLS`): a BIFF8 workbook stream in an OLE2 compound file, laid out as PhpSpreadsheet's
 //! `Writer\Xls` does (record order, COLINFO widths in 1/256 character, SST continued every 8224 bytes).
-//! Values, formulas and hyperlinks: cell styles, comments and drawings are not written (PORTING-RUST.md §44, §47, §53).
+//! Values, formulas, hyperlinks, styles and pictures: comments are not written (PORTING-RUST.md §44, §47, §53, §66).
 
 use crate::style::CellStyle;
 use crate::value::Value;
 use crate::xls_styles::{Styles, CELL_XF};
 use crate::xlsx_io::CellLink;
+use crate::xls_escher;
 use std::collections::{BTreeMap, HashMap};
 use std::io::{Cursor, Write};
 
@@ -34,7 +35,6 @@ const SUPBOOK: u16 = 0x01AE;
 const STYLE: u16 = 0x0293;
 const BOUNDSHEET: u16 = 0x0085;
 const SST: u16 = 0x00FC;
-const CONTINUE: u16 = 0x003C;
 const COLINFO: u16 = 0x007D;
 const DEFCOLWIDTH: u16 = 0x0055;
 const DIMENSIONS: u16 = 0x0200;
@@ -46,6 +46,7 @@ const BOOLERR: u16 = 0x0205;
 const LABELSST: u16 = 0x00FD;
 const FORMULA: u16 = 0x0006;
 const HLINK: u16 = 0x01B8;
+const CONTINUE: u16 = 0x003C;
 
 /// The undocumented parts PhpSpreadsheet's `Writer\Xls` writes in every hyperlink record (`writeUrlWeb`).
 const HLINK_CLSID_1: [u8; 20] = [0xD0, 0xC9, 0xEA, 0x79, 0xF9, 0xBA, 0xCE, 0x11, 0x8C, 0x82, 0x00, 0xAA, 0x00, 0x4B, 0xA9, 0x0B, 0x02, 0, 0, 0];
@@ -76,6 +77,8 @@ pub struct XlsSheet {
     pub page_breaks: Vec<usize>,
     /// `WithPrintArea`: (first row, first column, last row, last column), 1-based.
     pub print_area: Option<(usize, usize, usize, usize)>,
+    /// `WithDrawings`: the pictures of the sheet, anchored and ready to be written as Escher records.
+    pub pictures: Vec<xls_escher::Picture>,
 }
 
 /// Writes the workbook as an XLS file. Errors name what Excel cannot store.
@@ -89,6 +92,18 @@ pub fn write_xls(sheets: &[XlsSheet]) -> Result<Vec<u8>, String> {
     }
     cf.flush().map_err(|e| format!("compound file: {e}"))?;
     Ok(cf.into_inner().into_inner())
+}
+
+/// The `MSODRAWINGGROUP` record, split with `CONTINUE` records when its body is longer than one record
+/// (the stored pictures are in it). PhpSpreadsheet writes it as one record, with a length that is cut to 16 bits.
+fn drawing_group_records(body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let first = body.len().min(MAX_RECORD);
+    record(&mut out, xls_escher::MSODRAWINGGROUP, &body[..first]);
+    for part in body[first..].chunks(MAX_RECORD) {
+        record(&mut out, CONTINUE, part);
+    }
+    out
 }
 
 /// The records of the print areas: an internal SUPBOOK and an EXTERNSHEET entry per sheet, then one built-in
@@ -137,10 +152,16 @@ fn print_area_records(sheets: &[XlsSheet]) -> Vec<u8> {
 fn workbook_stream(sheets: &[XlsSheet]) -> Result<Vec<u8>, String> {
     let mut sst = Sst::default();
     let mut styles = Styles::new();
+    let picture_lists: Vec<&[xls_escher::Picture]> = sheets.iter().map(|s| s.pictures.as_slice()).collect();
+    let drawings = xls_escher::drawing_records(&picture_lists);
     let mut bodies = Vec::with_capacity(sheets.len());
-    for sheet in sheets {
-        bodies.push(sheet_body(sheet, &mut sst, &mut styles)?);
+    for (sheet, parts) in sheets.iter().zip(&drawings.sheets) {
+        bodies.push(sheet_body(sheet, parts, &mut sst, &mut styles)?);
     }
+    let drawing_group = match &drawings.group {
+        Some(body) => drawing_group_records(body),
+        None => Vec::new(),
+    };
 
     let mut head = Vec::new();
     record(&mut head, BOF, &bof(0x0005));
@@ -169,7 +190,7 @@ fn workbook_stream(sheets: &[XlsSheet]) -> Result<Vec<u8>, String> {
     let sst_bytes = sst_records(&sst);
     let defined_names = print_area_records(sheets);
     let tail_len = 4; // EOF: its header only, no data
-    let globals_len = head.len() + boundsheet_len + defined_names.len() + sst_bytes.len() + tail_len;
+    let globals_len = head.len() + boundsheet_len + defined_names.len() + drawing_group.len() + sst_bytes.len() + tail_len;
 
     let mut position = globals_len;
     for (name, body) in names.iter().zip(&bodies) {
@@ -178,6 +199,7 @@ fn workbook_stream(sheets: &[XlsSheet]) -> Result<Vec<u8>, String> {
     }
     // SUPBOOK, EXTERNSHEET and the print areas come after the sheets, before the shared strings (PhpSpreadsheet's order).
     head.extend_from_slice(&defined_names);
+    head.extend_from_slice(&drawing_group);
     head.extend_from_slice(&sst_bytes);
     record(&mut head, EOF, &[]);
     debug_assert_eq!(head.len(), globals_len);
@@ -207,7 +229,7 @@ fn legacy_password_hash(password: &str) -> u16 {
     verifier as u16
 }
 
-fn sheet_body(sheet: &XlsSheet, sst: &mut Sst, styles: &mut Styles) -> Result<Vec<u8>, String> {
+fn sheet_body(sheet: &XlsSheet, drawings: &[(Vec<u8>, Vec<u8>)], sst: &mut Sst, styles: &mut Styles) -> Result<Vec<u8>, String> {
     if sheet.grid.len() > MAX_ROWS {
         return Err(format!("sheet \"{}\" has more than {} rows", sheet.title, MAX_ROWS));
     }
@@ -348,6 +370,11 @@ fn sheet_body(sheet: &XlsSheet, sst: &mut Sst, styles: &mut Styles) -> Result<Ve
             continue;
         }
         hlink(&mut out, (link.row - 1) as u16, (link.col - 1) as u16, &link.url)?;
+    }
+    // Each picture: its part of the drawing, then its object record.
+    for (escher, object) in drawings {
+        record(&mut out, xls_escher::MSODRAWING, escher);
+        record(&mut out, xls_escher::OBJ, object);
     }
     record(&mut out, EOF, &[]);
     Ok(out)
@@ -616,6 +643,7 @@ mod tests {
             protection: None,
             page_breaks: Vec::new(),
             print_area: None,
+            pictures: Vec::new(),
         }
     }
 
@@ -733,7 +761,7 @@ mod tests {
             let mut s = sheet("One", vec![vec![Value::Str("a".into())]]);
             s.freeze = freeze;
             let mut sst = Sst::default();
-            let body = sheet_body(&s, &mut sst, &mut Styles::new()).unwrap();
+            let body = sheet_body(&s, &[], &mut sst, &mut Styles::new()).unwrap();
             let mut found = Vec::new();
             let mut at = 0;
             while at + 4 <= body.len() {
@@ -757,6 +785,35 @@ mod tests {
         assert!(plain.iter().all(|(t, _)| *t != PANE && *t != SELECTION));
         let a1 = records(Some((1, 1)));
         assert!(a1.iter().all(|(t, _)| *t != PANE), "(1, 1) freezes nothing");
+    }
+
+    #[test]
+    fn pictures_are_written_as_escher_records_and_large_groups_are_continued() {
+        use calamine::{Reader, Xls};
+        // 20 000 bytes of picture: the drawing group is longer than one record, so it needs CONTINUE records.
+        let mut data = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        data.extend(std::iter::repeat_n(7u8, 20_000));
+        let anchor = xls_escher::anchor(&HashMap::new(), (2, 2), (0, 0), (40, 40)).unwrap();
+        let mut s = sheet("Pics", vec![vec![Value::Str("x".into())]]);
+        s.pictures = vec![xls_escher::Picture { blip: xls_escher::Blip::Png, data, anchor }];
+        let bytes = write_xls(&[s]).unwrap();
+        let mut cf = cfb::CompoundFile::open(Cursor::new(bytes.clone())).unwrap();
+        let mut stream = Vec::new();
+        std::io::Read::read_to_end(&mut cf.open_stream("/Workbook").unwrap(), &mut stream).unwrap();
+        let mut types = Vec::new();
+        let mut i = 0;
+        while i + 4 <= stream.len() {
+            let typ = u16::from_le_bytes([stream[i], stream[i + 1]]);
+            let len = u16::from_le_bytes([stream[i + 2], stream[i + 3]]) as usize;
+            types.push(typ);
+            i += 4 + len;
+        }
+        let group = types.iter().position(|&t| t == xls_escher::MSODRAWINGGROUP).expect("a drawing group");
+        assert_eq!(types[group + 1], CONTINUE, "the group is continued");
+        assert!(types.contains(&xls_escher::MSODRAWING) && types.contains(&xls_escher::OBJ));
+        // The file still reads: the picture does not change the cells.
+        let mut book: Xls<_> = Xls::new(Cursor::new(bytes)).unwrap();
+        assert_eq!(book.worksheet_range("Pics").unwrap().get_value((0, 0)), Some(&calamine::Data::String("x".into())));
     }
 
     #[test]

@@ -1495,3 +1495,31 @@ Deviasi:
 - Pengaturan halaman (orientasi, kertas, margin, header, footer, skala) tidak ada di API export Rust, dan XLSX juga tidak menulisnya. Karena itu tidak ada yang perlu ditulis ke XLS.
 - Print area hanya satu rentang per sheet, karena `SheetSpec` menyimpan satu rentang. PhpSpreadsheet bisa menulis lebih dari satu, tetapi di API ini tidak tersedia.
 - Kata sandi dengan algoritma selain legacy belum didukung. Export ini hanya memakai legacy, yang juga dipakai PhpSpreadsheet secara default.
+
+## 66. Gambar (`WithDrawings`) pada ekspor XLS
+
+Gambar PNG dan JPEG sekarang ditulis ke XLS sebagai record Escher. Sebelumnya gambar hanya ditulis ke XLSX (§41), dan XLS diam-diam membuangnya. PhpSpreadsheet ternyata menulisnya: tiga gambar dari `Excel::raw(..., XLS)` terbaca kembali dengan `getDrawingCollection()`.
+
+Struktur, mengikuti `Writer\Xls\Workbook::buildWorkbookEscher`, `Writer\Xls\Escher`, dan `Writer\Xls\Worksheet::writeMsoDrawing` (`rust/src/xls_escher.rs`):
+- `MSODRAWINGGROUP` (0x00EB) sesudah record nama, sebelum SST: `DggContainer` dengan `Dgg` (id shape tertinggi, cluster per sheet bergambar, jumlah shape) dan `BstoreContainer` berisi satu BSE per gambar. Gambar tidak dideduplikasi, sama seperti PHP. BSE membawa blip PNG (0xF01E, instance 0x6E0) atau JPEG (0xF01D, instance 0x46A) dengan byte file asli.
+- Per sheet: `DgContainer` dengan `Dg`, `SpgrContainer` berisi shape grup, lalu satu `SpContainer` per gambar (flags 0x0A00, `Opt` 0x4104 berisi nomor blip, `ClientAnchor`, `ClientData`).
+- Record `MSODRAWING` (0x00EC) dibagi per gambar: bagian pertama memuat `DgContainer` sampai gambar pertama, bagian berikutnya satu `SpContainer` per gambar. Setiap bagian diikuti `OBJ` (0x005D) dengan `ftCmo` tipe gambar dan id gambar dalam sheet. Ini mengikuti `writeMsoDrawing`.
+- Anchor dihitung seperti `Shared\Xls::oneAnchor2twoAnchor`: lebar kolom default 64 piksel, lebar kolom eksplisit `round(w * 64 / 9.140625)` (Calibri 11), tinggi baris 20 piksel, offset dalam 1/1024 kolom dan 1/256 baris.
+- Ukuran gambar sama dengan jalur XLSX (`xlsx_io::drawing_pixel_size`): satu sisi menjaga rasio, tanpa sisi memakai piksel gambar, dan kedua sisi dipakai apa adanya (§41).
+- Drawing group yang lebih panjang dari 8224 byte dipecah dengan record `CONTINUE` (0x003C). Ini wajib untuk gambar yang besar.
+
+Verifikasi:
+- Byte: satu gambar di B2 (40×40) ditulis dari Rust dan dari PHP (`xls_one_image.php`). Dump Escher-nya identik (DGG, BSE, DG, SPGR, SP, Opt, ClientAnchor, OBJ), kecuali posisi record. Selisih pertama ada di flags shape (0x0A dengan 0x0A00): diperbaiki.
+- Readback PhpSpreadsheet (`xls_pictures_probe.php`), dua sheet, enam gambar: PNG di B2, D5, dan F1 (offset 3,4 dengan ukuran 24); lebar kolom B 20; JPEG di A3 (offset 5,7, lebar 120 saja, tinggi mengikuti rasio); PNG 200×200 (34 KB, melewati 8224 byte) di C2 dengan ukuran 100×50. Koordinat, offset, lebar, dan tinggi terbaca sama semua: `SAME`.
+- Laravel: `DrawingXlsExportTest` (`WithDrawings`, tiga gambar) menghasilkan XLS yang dibaca PhpSpreadsheet dengan tiga gambar.
+- Tes Rust: 190 lulus, clippy 0 peringatan. Tes baru: anchor pada sel default dan lebar kolom eksplisit, deteksi tipe blip, layout record per gambar, indeks blip lintas sheet, dan `CONTINUE` untuk gambar 20 KB, dengan calamine tetap membaca sel.
+
+Chart dan komentar pada XLS (dicek, tidak ditulis di kedua sisi):
+- Chart: `Excel::raw(ChartXlsExportTest, XLS)` menghasilkan 0 chart terbaca, sedangkan kontrol XLSX dengan data sama menghasilkan 2. PHP tidak menulis chart ke XLS, dan Rust juga tidak (`XlsSheet` tidak punya field chart). Sama.
+- Komentar: `xls_comment_probe.php` menulis komentar sel ke XLS dan hasilnya 0 komentar terbaca. Rust juga tidak menulisnya. Sama.
+
+Deviasi yang disengaja:
+- Format gambar selain PNG dan JPEG (GIF, BMP, TIFF, dan sebagainya) menghasilkan error `PictureFormatInXls`. PhpSpreadsheet mengonversinya ke PNG lewat GD. Rust tidak punya konversi itu, dan tidak mau menulis gambar yang diam-diam hilang.
+- Lebar dan tinggi yang diberikan keduanya dipakai apa adanya, seperti di XLSX (§41). Di PhpSpreadsheet dengan `resizeProportional` aktif (default), `setWidth(100)` lalu `setHeight(50)` menghasilkan 50×50, karena `setHeight` menghitung ulang lebar. Hasilnya bergantung pada urutan pemanggilan, yang tidak bisa diwakili API Rust. Verifikasi dilakukan dengan `setResizeProportional(false)`.
+- Gambar di kolom atau baris dengan lebar nol menghasilkan error `XlsAnchor`. PhpSpreadsheet tidak memberi anchor (`oneAnchor2twoAnchor` mengembalikan null). Rust tidak punya baris dengan tinggi kustom, jadi tinggi baris selalu 20 piksel.
+- Tidak ada chart, komentar, atau pengaturan halaman di XLS (lihat di atas dan §64).

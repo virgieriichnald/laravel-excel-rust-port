@@ -1022,6 +1022,20 @@ fn numeric_text_cells(bytes: &[u8], part: &str) -> Result<HashMap<(usize, usize)
 
 /// Reads an XLS workbook (BIFF8) into sheets, as XLSX is read: values, and formula text for formula cells.
 /// Hyperlinks and rich text are not read from XLS, so those cells keep their plain text.
+/// The width and height in pixels a drawing is shown at. One given side keeps the image's aspect ratio, and
+/// no side keeps the image's own pixels, as `Worksheet\Drawing` sizes it with `resizeProportional` (§41).
+pub fn drawing_pixel_size(path: &str, width: Option<u32>, height: Option<u32>) -> Result<(u32, u32), XlsxIoError> {
+    let image = Image::new(path)?;
+    let (raw_w, raw_h) = (image.width(), image.height());
+    let (w, h) = match (width, height) {
+        (Some(w), Some(h)) => (w as f64, h as f64),
+        (Some(w), None) if raw_w > 0.0 => (w as f64, (raw_h * w as f64 / raw_w).round()),
+        (None, Some(h)) if raw_h > 0.0 => ((raw_w * h as f64 / raw_h).round(), h as f64),
+        _ => (raw_w, raw_h),
+    };
+    Ok((w.round() as u32, h.round() as u32))
+}
+
 pub fn read_xls_sheets(bytes: &[u8]) -> Result<Sheets, XlsxIoError> {
     let mut wb: Xls<Cursor<Vec<u8>>> = Xls::new(Cursor::new(bytes.to_vec())).map_err(|e| XlsxIoError::Read(e.to_string()))?;
     let names = wb.sheet_names();
