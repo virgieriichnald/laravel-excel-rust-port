@@ -1028,6 +1028,10 @@ Perbaikan: `value::number_value` (dipakai XLSX dan ODS) mengubah angka utuh menj
 
 Verifikasi: file XLSX dengan 12 sel (bool, pecahan, angka utuh, tanggal berformat, persen, waktu, teks dengan spasi, baris baru, teks kosong, formula, teks angka `007`, teks) dibaca `Excel::import` Laravel dan impor Rust. 11 dari 12 sel cocok dengan tipe yang sama.
 
-Yang belum cocok: sel formula. Rust mengembalikan nilai hasil hitung dari cache (`2`), sedangkan Laravel mengembalikan teks formula (`=C1*2`). Impor ODS sudah memakai teks formula, jadi impor XLSX perlu mengikuti aturan yang sama. Itu belum dikerjakan.
+Sel formula: sebelumnya Rust mengembalikan nilai cache (`2`), sedangkan Laravel mengembalikan teks formula (`=C1*2`). Sekarang impor XLSX membaca formula lewat `worksheet_formula` calamine dan menulisnya sebagai `=formula`, sama dengan ODS. Formula bersama (`t="shared"`) diperluas oleh calamine.
+
+Verifikasi formula: file dengan formula di dua sheet, formula teks (`="a"&"b"`), referensi antar-sheet (`=Other!A1+1`), dan formula bersama (A1 master, A2 dan A3 turunan) dibaca Laravel (`Excel::import`) dan Rust. Semua sel cocok (11 sel, tipe sama). File `php_types.xlsx` juga sekarang 12 dari 12 sel cocok.
+
+Biaya: formula dibaca dengan membaca ulang sheet XML, jadi impor XLSX membaca sheet dua kali. Belum diukur kecepatannya.
 
 Hasil: tes Rust 132 lulus, clippy 0 warning.

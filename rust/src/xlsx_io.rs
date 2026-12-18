@@ -474,9 +474,38 @@ pub fn read_xlsx_sheets_with_links(bytes: &[u8]) -> Result<(Sheets, Vec<Vec<Cell
             line.extend(row.iter().map(data_to_value));
             grid.push(line);
         }
+        place_formulas(&mut wb, &name, &mut grid);
         out.push((name, grid));
     }
     Ok((out, links_out))
+}
+
+/// Puts each formula cell's text in the grid as `=formula`, as Laravel's import reads it (the
+/// formula, not its cached result). Shared formulas are expanded by calamine. A sheet whose
+/// formulas cannot be read keeps its values.
+fn place_formulas(wb: &mut Xlsx<Cursor<Vec<u8>>>, name: &str, grid: &mut Vec<Vec<Value>>) {
+    let Ok(formulas) = wb.worksheet_formula(name) else {
+        return;
+    };
+    let Some((start_row, start_col)) = formulas.start().map(|(r, c)| (r as usize, c as usize)) else {
+        return;
+    };
+    for (r, row) in formulas.rows().enumerate() {
+        for (c, text) in row.iter().enumerate() {
+            if text.is_empty() {
+                continue;
+            }
+            let (row_index, col_index) = (start_row + r, start_col + c);
+            if grid.len() <= row_index {
+                grid.resize(row_index + 1, Vec::new());
+            }
+            let line = &mut grid[row_index];
+            if line.len() <= col_index {
+                line.resize(col_index + 1, Value::Null);
+            }
+            line[col_index] = Value::Str(format!("={text}"));
+        }
+    }
 }
 
 /// Reads the first sheet of an XLSX file into a grid (`grid[0]` = worksheet row 1).
@@ -598,6 +627,19 @@ mod tests {
         assert_eq!(sheets.len(), 2);
         assert_ne!(sheets[0].0, sheets[1].0);
         assert!(sheets[1].0.chars().count() <= 31);
+    }
+
+    #[test]
+    fn formula_cells_are_read_as_their_text() {
+        struct Formulas;
+        impl crate::export::Export for Formulas {
+            fn rows(&self) -> Vec<Vec<Value>> {
+                vec![vec![Value::Str("=1+2".into()), Value::Str("=SUM(A1:A2)".into()), Value::Int(3)]]
+            }
+        }
+        let bytes = crate::export::export_workbook(&[&Formulas], crate::export::Format::Xlsx).unwrap();
+        let (sheets, _) = read_xlsx_sheets_with_links(&bytes).unwrap();
+        assert_eq!(sheets[0].1[0], vec![Value::Str("=1+2".into()), Value::Str("=SUM(A1:A2)".into()), Value::Int(3)]);
     }
 
     #[test]
