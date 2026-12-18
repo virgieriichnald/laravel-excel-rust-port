@@ -936,7 +936,7 @@ Verifikasi: 12 file HTML (keluaran ekspor PHP dan Rust, serta file uji dengan ta
 
 Deviasi:
 - Hanya nilai sel yang dibaca. Gaya, gambar, komentar, dan formatting merge tidak dibaca.
-- Nilai sel diperlakukan sebagai teks, sama seperti impor CSV di port ini. PhpSpreadsheet menjalankan value binder (`setCellValue`) yang mengubah teks numerik menjadi angka. Ini belum disamakan untuk HTML dan CSV.
+- Nilai sel diperlakukan sebagai teks, sama seperti impor CSV di port ini. PhpSpreadsheet menjalankan value binder (`setCellValue`) yang mengubah teks numerik menjadi angka. Untuk CSV sudah disamakan di §49. HTML belum.
 - Parser hanya memperbaiki markup yang dibutuhkan (penutupan implisit, end tag yatim). libxml memperbaiki lebih banyak, sehingga markup yang sangat rusak bisa menghasilkan kursor berbeda.
 - Judul sheet dari `<title>` belum dipakai. Impor berdasarkan nama sheet untuk HTML menggunakan nama kosong.
 - Laravel mengimpor HTML lewat `Sheet::import` dengan reader yang sama, tetapi verifikasi ini membandingkan grid langsung, bukan pipeline impor Laravel lengkap.
@@ -1188,3 +1188,105 @@ Verifikasi, dua arah, dengan PhpSpreadsheet (`formulas.txt`, 24 formula):
 - Nilai hitung file Rust dengan mesin formula PhpSpreadsheet sesuai dengan perilaku Excel untuk formula tanpa referensi melingkar, misalnya `(1+2)%` = 0,03, `2^3^2` = 64 (kiri ke kanan), `ROUND(1.5,0)` = 2, `LEN("a""b")` = 3, `A1/B1-C1` = #DIV/0!. Formula di A1:A3 mengarah ke dirinya sendiri, jadi hasil untuk yang bergantung padanya tidak bermakna.
 
 Tes Rust: `xls_formula::tests` (9 kasus: byte ptg untuk referensi, rentang, fungsi tetap dan variabel, string, boolean, error, persen, presedensi, dan kasus yang harus error) dan `formulas_are_written_as_formula_records_and_read_back_as_text` (round-trip lewat calamine: formula yang di-encode terbaca sebagai `=...`, yang tidak di-encode tetap sebagai teks).
+
+## 48. Siklus lanjutan: status daftar sisa
+
+Daftar dikerjakan menurut `CLAUDE.md`. Permintaan pengguna selama siklus: PDF (impor dan layout) ditunda dan tidak dikerjakan sekarang.
+
+Ditutup dengan membaca sumber PHP (tanpa perubahan kode):
+- **HTML dengan `WithMultipleSheets` dan satu sheet.** `Writer\Html::writeAllSheets()` hanya mengatur `sheetIndex = null`. Navigasi `<ul class="navigation">` ditulis hanya jika sheet lebih dari satu (`generateNavigation`, cabang `count($sheets) > 1`). Rust juga hanya menulis navigasi untuk lebih dari satu sheet, jadi keduanya sama.
+- **Nama sheet default.** PhpSpreadsheet memakai `Worksheet`, dan Rust memakai fallback `Worksheet`, `Worksheet1`, ... (`xlsx_io::sheet_names`). Ini sama dengan kode PHP.
+
+Tidak dikerjakan dan ditandai terbuka:
+- **`AfterBatch`**: hanya dimunculkan oleh `Imports/ModelImporter.php`. Bergantung pada impor model, yang menunggu keputusan pengguna.
+- **`AfterChunk` untuk ekspor**: hanya dimunculkan oleh `Jobs/AppendQueryToSheet` (`ShouldQueue`). Jalur sinkron tidak memicunya. Rust belum punya antrean.
+- **Queue driver selain sync**: membutuhkan keputusan tentang runtime antrean. Tercatat `[butuh keputusan]`.
+- **Impor model** dan **PDF** (impor dan layout): tidak dikerjakan, sesuai permintaan pengguna dan keputusan yang belum dibuat.
+
+Belum diverifikasi atau belum diperbaiki (dibawa ke siklus berikutnya):
+- Break halaman `0` dan `1048576`, dan lebih dari 1023 break (§32).
+- Huruf besar-kecil hex warna pada `toHtml` (§32).
+- Tahun dua digit pada tanggal, heuristik `date_parse` (§34).
+- `Int` di atas 2^53 (§34). Butuh patch XML karena `rust_xlsxwriter` hanya menerima `f64`.
+- Drawing dengan `oneCellAnchor` (PHP) dan chart dengan ukuran bottom-right anchor (§41–42).
+- Chart `scatter`, `bubble`, dan kombinasi (§42).
+- XLS: hyperlink dan sistem tanggal 1904 belum diverifikasi (§46).
+- Formula XLS dengan nilai cache 0: belum diverifikasi cara Excel dan LibreOffice membukanya (§47).
+
+## 49. Impor model (`ToModel`) dan binder nilai CSV
+
+### 49.1 Binder nilai CSV
+
+PhpSpreadsheet memakai `DefaultValueBinder` untuk setiap sel CSV. Teks yang terbaca sebagai angka menjadi angka, dan sel kosong menjadi null di Laravel. Rust sebelumnya membiarkan semuanya sebagai teks. Sekarang `csv_io::bind_field` menirunya:
+- Kosong menjadi `Null`.
+- `^[+-]?(\d+\.?\d*|\d*\.?\d+)([Ee][-+]?[0-2]?\d{1,3})?$` menjadi angka. Bilangan bulat tanpa titik dan eksponen menjadi `Int`, sisanya `Float`, sama dengan `0 + $value` di `Cell::setValueExplicit`.
+- Tetap teks: angka dengan nol di depan (`007`, `0e5`), lebih dari 15 digit tanpa titik atau eksponen (batas `999999999999999`), eksponen yang tidak lolos regex, dan nilai yang tidak finite.
+
+Verifikasi: `ToArray` PHP dan impor Rust pada `model_input.csv` (7 baris, termasuk `qty` kosong) sama persis: `1, 0, 3, 4, 0, 6, null`. Tes `csv_fields_bind_like_phpspreadsheet_default_value_binder` memeriksa kasus batas di atas.
+
+Deviasi: HTML belum memakai binder ini (§36).
+
+### 49.2 Model import
+
+Trait `ToModel` (`rust/src/model_import.rs`), dipilih pengguna: trait persist sendiri, tanpa antrean.
+- `model(row) -> Vec<Model>`: nol model melewati baris, lebih dari satu model menulis semuanya, seperti `Collection::wrap` di Laravel.
+- `batch_size()`: batch dihitung per baris yang dibaca, termasuk baris yang `model()`-nya kosong. Batch satu baris disimpan baris per baris, seperti `singleFlush`.
+- `persist(batch)`: menerima semua model dalam satu batch. Batch tanpa model tidak disimpan, tetapi `AfterBatch` tetap muncul.
+- `transaction(f)`: default hanya memanggil `f`. Laravel membungkus seluruh impor dalam `DB::transaction` (`Reader.php`), jadi kegagalan di batch mana pun membatalkan semua batch. Pengguna harus menimpa `transaction` dengan transaksi database agar perilaku ini sama.
+
+Verifikasi dengan `Excel::import` Laravel (`tests/ModelImportTest.php`, SQLite memori, tiga skenario, setiap skenario proses terpisah). Daftar model yang dibuat `model()` dan event `AfterBatch` dibandingkan dengan probe Rust (`examples/model_probe.rs`, sekarang dihapus):
+- Batch 1, tanpa null: model 7 sama, `AfterBatch` 2..8 sama.
+- Batch 2, null untuk `qty` 0: model 5 sama, `AfterBatch` 2, 4, 6, 8 sama.
+- Batch 1, dua model per baris, null untuk `qty` 0: model 10 sama, `AfterBatch` sama.
+- Isi tabel PHP sama dengan model yang dihasilkan.
+
+Verifikasi kegagalan (PHP):
+- Validasi gagal di baris 4 dengan batch 1: tabel kosong. Pada batch sebelumnya, `a` dan `b` sudah disimpan, lalu dibatalkan oleh transaksi. Rust juga tidak menyimpan apa pun, karena membaca dan memvalidasi sebelum menyimpan.
+- Gagal menyimpan baris 3 (kolom tidak ada): tabel kosong, termasuk `a` dan `b`. Ini sesuai dengan rollback, dan ditiru Rust lewat `transaction`.
+
+Tes Rust: `model_import::tests` (4 tes: batch dan baris yang dilewati, rollback saat gagal menyimpan, validasi yang tidak menyimpan apa pun, dan default `transaction` yang tidak membatalkan batch yang sudah tersimpan).
+
+Deviasi yang tetap:
+- **Urutan event.** Rust mengeluarkan `AfterSheet` dan `AfterImport` sebelum `AfterBatch`, karena pembacaan selesai dulu lalu batch disimpan. Laravel menyisipkan `AfterBatch` di antara `BeforeSheet` dan `AfterSheet`.
+- **Yang tidak diport dari `ModelImporter`:** `WithUpserts`, `WithUpsertColumns`, `WithSkipDuplicates`, `PersistRelations` (cascade), `SkipsOnError`, `rememberRowNumber`, dan `WithColumns` untuk model. Hanya `ToModel`, `WithBatchInserts`, `WithValidation` (lewat `Import::rules`), dan `SkipsEmptyRows` yang ikut lewat pembacaan.
+- **`AfterBatch` memakai nomor baris pertama batch.** Ini cocok dengan PHP pada ketiga skenario.
+- **Default `transaction` tidak melakukan apa-apa.** Pengguna yang tidak menimpanya mendapat hasil yang berbeda dari Laravel saat gagal menyimpan. Tes `default_transaction_keeps_batches_that_were_saved` mendokumentasikan hal ini.
+
+## 50. Page break dan print area: `rowBreaks` ditulis sendiri
+
+`set_page_breaks` (rust_xlsxwriter) membuang break di baris 0 dan menolak baris yang diterima PHP, jadi break tidak lagi diberikan ke sana. `xlsx_io::row_breaks_xml` membuat elemen `rowBreaks` dengan bentuk yang sama seperti `Writer\Xlsx\Worksheet` (`brk id man`, dan `max` hanya kalau sheet punya print area). `add_to_parts` menyisipkannya ke `xl/worksheets/sheetN.xml` setelah workbook disimpan, sebelum elemen yang urutannya sesudah `rowBreaks` (`colBreaks`, `drawing`, dan seterusnya). Break duplikat dibuang seperti PHP menimpa kunci sel yang sama.
+
+Batas validasi: nomor baris sampai 1048576 diterima, di atas itu `InvalidPageBreak`. Ini sesuai PHP: `setBreak('A1048576')` ditulis, `A1048577` gagal saat simpan. Tes `invalid_settings_are_rejected_for_every_format_like_phpspreadsheet_close` sekarang memakai 1048577, dan asumsi lama di §31 bahwa 1048576 ditolak sudah keliru.
+
+Verifikasi (`e2e/tests/BreaksTest.php` menulis `php_breaks.xlsx`, `breaks_read.php` membacanya; Rust menulis `rs_breaks.xlsx` dibandingkan dengan readback yang sama). Tiga sheet:
+- Sheet A: break 0, 3, 6, 1048576, print area `A1:B4`. Readback: `A0, A3, A6, A1048576` dan `A1:B4`, sama dengan PHP.
+- Sheet B: hanya print area `B2:C3`. Sama.
+- Sheet C: 1101 break (lebih dari 1023). Readback 1101 break, sama.
+
+## 51. Hyperlink XLS, tanggal 1904, dan nilai cache formula XLS
+
+Hyperlink XLS (`rust/src/xls_links.rs`, impor): calamine tidak membaca `HLINK`, jadi modul ini membaca stream `Workbook` sendiri. Posisi tiap sheet diambil dari `BOUNDSHEET`, lalu record `HLINK` dibaca sampai `EOF`. Tipe link dan bentuk field mengikuti `Reader\Xls::readHyperLink`: URL (moniker `0xE0`), file lokal dengan `..\` untuk setiap naik direktori, `sheet://` untuk link ke workbook, dan `#` setelah URL atau file lokal kalau link punya teks (tidak untuk `sheet://`). Link UNC dan tipe tak dikenal diabaikan. Link yang mencakup banyak sel diterapkan ke tiap sel selama total sel tidak melebihi 2500; sesudah itu hanya sel kiri-atas.
+
+Verifikasi: file XLS yang ditulis PhpSpreadsheet dengan delapan link (URL, `mailto:`, `sheet://Two!A1`, file lokal `other.xls`, `..\up\file.xls`, sel di dalam range merge, dan link di sheet kedua). Readback PhpSpreadsheet dan pembacaan Rust menghasilkan himpunan sel dan URL yang sama. Batas 2500 diuji dengan tes unit (`a_range_past_the_budget_keeps_only_its_top_left_cell`), belum dengan PHP.
+
+Tanggal 1904: file dengan kalender 1904 (`Date::CALENDAR_MAC_1904`) diimpor Laravel `ToArray` dan Rust. Nilai mentah sama: `42369` (2020-01-01), `42797.25`, dan `1.5` serta `7` di kolom lain. Sel teks dan header juga sama.
+
+Nilai cache formula XLS (ditulis 0): LibreOffice menghitung ulang formula saat membuka file dari Rust. `=1+2*3` terbaca 7 dan `(1+2)%` terbaca 0,03, bukan 0. Excel belum diuji.
+
+## 52. Sisa deviasi dan pekerjaan yang belum dikerjakan
+
+Dikerjakan di siklus ini tetapi dengan deviasi yang tetap:
+- **Radar.** Jenis dan jumlah series sama dengan PHP, tetapi grouping berbeda. PHP menulis `<c:grouping val="standard"/>` di dalam `radarChart`, sedangkan Rust menulis `<c:radarStyle val="marker"/>` karena rust_xlsxwriter tidak punya gaya `standard`.
+- **Scatter.** Sama dengan PHP pada jenis, grouping, legend, judul, dan label series. Rust juga menulis numCache, yang tidak ditulis PhpSpreadsheet, dan sheet dirujuk sebagai `Sales!` bukan `'Sales'!`. Keduanya merujuk sel yang sama.
+
+Belum dikerjakan:
+- **Huruf besar-kecil hex warna pada `toHtml`** (§32). Rust menulis warna XLSX sebagai angka dengan huruf besar. Nilai warnanya sama, tetapi string CSS berbeda dalam huruf besar-kecil. Memperbaikinya butuh penulisan warna yang mempertahankan kasus di `styles.xml`, dan rust_xlsxwriter tidak mendukungnya.
+- **`Int` di atas 2^53** (§34). Rust menulis angka sebagai `f64`, sehingga bilangan bulat di atas 2^53 kehilangan presisi. Belum diuji terhadap PHP.
+- **Anchor drawing `oneCellAnchor`, dan ukuran chart dengan bottom-right cell.** PHP memakai `oneCellAnchor` dan `setBottomRightPosition`, sedangkan Rust memakai `twoCellAnchor` dengan ukuran piksel. Perlu patch XML pada drawing dan chart.
+- **Chart `bubble` dan kombinasi.** rust_xlsxwriter tidak menyediakannya.
+- **Event `AfterBatch` terhadap `AfterSheet`** (§49). Urutan event tetap berbeda dari Laravel.
+- **Tanggal dua digit tahun.** PhpSpreadsheet memakai `DateValue::fromString2` dan `date_parse` bawaan. Perilaku Rust belum diuji terhadap PHP.
+- **Ekspor XLS hyperlink.** Belum dicek apakah ekspor XLS menulis `HLINK`. Hanya impor yang diverifikasi di §51.
+- **Verifikasi Excel.** Nilai cache formula dan hyperlink XLS belum dibuka di Excel, hanya di LibreOffice dan PhpSpreadsheet.
+
+Tidak dikerjakan karena keputusan pengguna: impor model dan queue (sudah diputuskan: trait persist sendiri, tanpa antrean, §49), dan PDF (ditunda oleh pengguna).

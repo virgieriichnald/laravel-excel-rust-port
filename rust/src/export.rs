@@ -200,7 +200,8 @@ fn sheet_settings(sheet: &dyn Export) -> Result<SheetSettings, ExportError> {
         None => None,
     };
     let page_breaks = sheet.page_breaks();
-    if let Some(row) = page_breaks.iter().find(|r| **r >= 1_048_576) {
+    // Excel's last row is 1048576; PhpSpreadsheet rejects anything above it when it saves.
+    if let Some(row) = page_breaks.iter().find(|r| **r > 1_048_576) {
         return Err(ExportError::InvalidPageBreak(*row));
     }
     Ok((sheet.sheet_protection(), page_breaks, print_area))
@@ -592,6 +593,32 @@ mod tests {
     }
 
     #[test]
+    fn scatter_and_radar_charts_are_written() {
+        use crate::chart::{Chart, ChartKind, ChartSeries};
+        struct Two;
+        impl Export for Two {
+            fn rows(&self) -> Vec<Vec<Value>> {
+                vec![vec![Value::Int(1), Value::Int(2)], vec![Value::Int(2), Value::Int(4)]]
+            }
+            fn charts(&self) -> Vec<Chart> {
+                let mut scatter = Chart::new("s", ChartKind::Scatter, "D1");
+                scatter.series = vec![ChartSeries { name: None, categories: Some("A1:A2".into()), values: "B1:B2".into() }];
+                let mut radar = Chart::new("r", ChartKind::Radar, "D18");
+                radar.series = vec![ChartSeries { name: None, categories: Some("A1:A2".into()), values: "B1:B2".into() }];
+                vec![scatter, radar]
+            }
+        }
+        let bytes = export_bytes(&Two, Format::Xlsx).unwrap();
+        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+        let mut first = String::new();
+        std::io::Read::read_to_string(&mut zip.by_name("xl/charts/chart1.xml").unwrap(), &mut first).unwrap();
+        assert!(first.contains("<c:scatterChart>"));
+        let mut second = String::new();
+        std::io::Read::read_to_string(&mut zip.by_name("xl/charts/chart2.xml").unwrap(), &mut second).unwrap();
+        assert!(second.contains("<c:radarChart>"));
+    }
+
+    #[test]
     fn charts_are_written_into_the_sheet_package() {
         use crate::chart::{Chart, ChartKind, ChartSeries, LegendPosition};
         struct WithChart;
@@ -766,16 +793,16 @@ mod tests {
             vec![vec![Value::Int(1)]]
         }
         fn page_breaks(&self) -> Vec<usize> {
-            vec![1_048_576]
+            vec![1_048_577]
         }
     }
 
     #[test]
     fn invalid_settings_are_rejected_for_every_format_like_phpspreadsheet_close() {
         let err = export_bytes(&BadBreak, Format::Xlsx).unwrap_err();
-        assert!(matches!(err, ExportError::InvalidPageBreak(1_048_576)));
+        assert!(matches!(err, ExportError::InvalidPageBreak(1_048_577)));
         let err = export_bytes(&BadBreak, Format::Csv).unwrap_err();
-        assert!(matches!(err, ExportError::InvalidPageBreak(1_048_576)));
+        assert!(matches!(err, ExportError::InvalidPageBreak(1_048_577)));
         let err = export_bytes(&Settings("$A$1:$B$2"), Format::Csv).unwrap_err();
         assert!(matches!(err, ExportError::InvalidPrintArea(_)));
     }

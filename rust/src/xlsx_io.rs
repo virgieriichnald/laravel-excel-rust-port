@@ -198,6 +198,8 @@ fn chart_type(kind: crate::chart::ChartKind) -> ChartType {
         ChartKind::Area => ChartType::Area,
         ChartKind::Pie => ChartType::Pie,
         ChartKind::Doughnut => ChartType::Doughnut,
+        ChartKind::Scatter => ChartType::Scatter,
+        ChartKind::Radar => ChartType::Radar,
     }
 }
 
@@ -487,12 +489,6 @@ pub fn write_sheet_specs(specs: &[SheetSpec]) -> Result<Vec<u8>, XlsxIoError> {
             }
         }
 
-        // The number is the row a break follows, as PHP's `setBreak('A' . $row)` uses it.
-        let breaks: Vec<u32> = spec.page_breaks.iter().filter(|r| **r < 1_048_576).map(|r| *r as u32).collect();
-        if !breaks.is_empty() {
-            sheet.set_page_breaks(&breaks)?;
-        }
-
         if let Some((r1, c1, r2, c2)) = spec.print_area {
             sheet.set_print_area((r1 - 1) as u32, (c1 - 1) as u16, (r2 - 1) as u32, (c2 - 1) as u16)?;
         }
@@ -504,7 +500,78 @@ pub fn write_sheet_specs(specs: &[SheetSpec]) -> Result<Vec<u8>, XlsxIoError> {
             }
         }
     }
-    Ok(workbook.save_to_buffer()?)
+    let bytes = workbook.save_to_buffer()?;
+    // Page breaks are written here, not by `set_page_breaks`: that drops a break at row 0 and rejects rows
+    // PHP accepts (PORTING-RUST.md §50).
+    let mut patches = Vec::new();
+    for (i, spec) in specs.iter().enumerate() {
+        if !spec.page_breaks.is_empty() {
+            let max_col = spec.grid.iter().map(Vec::len).max().unwrap_or(0).max(1);
+            let max = spec.print_area.map(|_| max_col);
+            patches.push((format!("xl/worksheets/sheet{}.xml", i + 1), row_breaks_xml(&spec.page_breaks, max)));
+        }
+    }
+    if patches.is_empty() {
+        return Ok(bytes);
+    }
+    add_to_parts(&bytes, &patches)
+}
+
+/// A `rowBreaks` element as PhpSpreadsheet writes it: one `brk` per distinct row, with `max` (the last
+/// column) only when the sheet has a print area. The id is the row the break follows.
+fn row_breaks_xml(rows: &[usize], max: Option<usize>) -> String {
+    let mut unique: Vec<usize> = Vec::new();
+    for &row in rows {
+        if !unique.contains(&row) {
+            unique.push(row);
+        }
+    }
+    let mut xml = format!("<rowBreaks count=\"{0}\" manualBreakCount=\"{0}\">", unique.len());
+    for row in unique {
+        match max {
+            Some(m) => xml.push_str(&format!("<brk id=\"{row}\" man=\"1\" max=\"{m}\"/>")),
+            None => xml.push_str(&format!("<brk id=\"{row}\" man=\"1\"/>")),
+        }
+    }
+    xml.push_str("</rowBreaks>");
+    xml
+}
+
+/// Inserts each element into its part of the package, before the first element that the schema orders after
+/// `rowBreaks` (or before `</worksheet>`).
+fn add_to_parts(bytes: &[u8], patches: &[(String, String)]) -> Result<Vec<u8>, XlsxIoError> {
+    use std::io::{Read, Write};
+    const AFTER: [&str; 13] = [
+        "<colBreaks", "<customProperties", "<cellWatches", "<ignoredErrors", "<smartTags", "<drawing",
+        "<legacyDrawing", "<legacyDrawingHF", "<picture", "<oleObjects", "<controls", "<webPublishItems",
+        "<tableParts",
+    ];
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(|e| XlsxIoError::Read(e.to_string()))?;
+    let mut out = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    for i in 0..archive.len() {
+        let mut file = archive.by_index(i).map_err(|e| XlsxIoError::Read(e.to_string()))?;
+        let name = file.name().map_err(|e| XlsxIoError::Read(e.to_string()))?.to_string();
+        let mut data = Vec::new();
+        file.read_to_end(&mut data).map_err(|e| XlsxIoError::Read(e.to_string()))?;
+        if let Some((_, element)) = patches.iter().find(|(part, _)| *part == name) {
+            let xml = String::from_utf8(data).map_err(|e| XlsxIoError::Read(e.to_string()))?;
+            let at = AFTER
+                .iter()
+                .filter_map(|tag| xml.find(tag))
+                .min()
+                .or_else(|| xml.rfind("</worksheet>"))
+                .ok_or_else(|| XlsxIoError::Read(format!("no end of worksheet in {name}")))?;
+            let mut patched = String::with_capacity(xml.len() + element.len());
+            patched.push_str(&xml[..at]);
+            patched.push_str(element);
+            patched.push_str(&xml[at..]);
+            data = patched.into_bytes();
+        }
+        out.start_file(name, options).map_err(|e| XlsxIoError::Read(e.to_string()))?;
+        out.write_all(&data).map_err(|e| XlsxIoError::Read(e.to_string()))?;
+    }
+    Ok(out.finish().map_err(|e| XlsxIoError::Read(e.to_string()))?.into_inner())
 }
 
 /// Writes plain sheets `(title, grid)` with no column formats, widths or freeze pane.

@@ -31,6 +31,8 @@ pub enum ImportError {
     SheetNotFound(String),
     /// Reading this file format is not ported yet.
     FormatNotSupported(&'static str),
+    /// `ToModel::persist` failed; the message is the error it returned.
+    Persist(String),
     /// `WithValidation` names a rule this port does not implement (Laravel rejects unknown rules).
     UnsupportedRule(String),
     Csv(csv::Error),
@@ -274,6 +276,8 @@ pub enum ImportEvent {
     BeforeSheet(usize),
     AfterSheet(usize),
     AfterChunk(usize),
+    /// `AfterBatch`: a model batch was persisted; the payload is its first sheet row.
+    AfterBatch(usize),
     AfterImport,
     ImportFailed(String),
 }
@@ -329,7 +333,8 @@ fn read_workbook(
         Format::Pdf => return Err(ImportError::FormatNotSupported("pdf")),
         Format::Xls => {
             let sheets = xlsx_io::read_xls_sheets(bytes)?;
-            let links = sheets.iter().map(|_| Vec::new()).collect();
+            let mut links = crate::xls_links::read_xls_links(bytes)?;
+            links.resize_with(sheets.len(), Vec::new);
             (sheets, links)
         }
         Format::Xlsx => xlsx_io::read_xlsx_sheets_with_links(bytes)?,

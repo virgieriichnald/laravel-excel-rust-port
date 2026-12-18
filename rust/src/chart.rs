@@ -16,6 +16,10 @@ pub enum ChartKind {
     Area,
     Pie,
     Doughnut,
+    /// Scatter with markers (`scatterChart`). The series' categories are the X values.
+    Scatter,
+    /// Filled radar (`radarChart`).
+    Radar,
 }
 
 /// Where the legend is drawn. `Chart::legend == None` draws no legend.

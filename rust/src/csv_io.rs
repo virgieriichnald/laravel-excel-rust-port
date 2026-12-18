@@ -241,6 +241,59 @@ pub fn detect_delimiter(body: &[u8], enclosure: u8) -> u8 {
 
 /// `read_csv` with explicit delimiter and enclosure. A leading UTF-8 BOM is always removed,
 /// so the first heading is not corrupted.
+/// PhpSpreadsheet's `DefaultValueBinder`, as a CSV field is read: an empty field is an empty cell, and text
+/// that reads as a plain number becomes a number. Anything else stays text (PORTING-RUST.md §49).
+fn bind_field(field: &str) -> Value {
+    if field.is_empty() {
+        return Value::Null;
+    }
+    plain_number(field).unwrap_or_else(|| Value::Str(field.to_string()))
+}
+
+/// `dataTypeForValue` for text: `^[+-]?(\d+\.?\d*|\d*\.?\d+)([Ee][-+]?[0-2]?\d{1,3})?$`, with no leading
+/// zero (`007`, `0e5`; but `0.5` is fine), no more than 15 digits unless it has a point or exponent,
+/// and a finite value. An integer literal is an `Int`, as `0 + $value` gives in PHP; anything else a `Float`.
+fn plain_number(text: &str) -> Option<Value> {
+    let body = match text.as_bytes().first() {
+        Some(b'+' | b'-') => &text[1..],
+        _ => text,
+    };
+    if body.len() > 1 && body.starts_with('0') && !body.starts_with("0.") {
+        return None;
+    }
+    let (mantissa, exponent) = match body.find(['e', 'E']) {
+        Some(i) => (&body[..i], Some(&body[i + 1..])),
+        None => (body, None),
+    };
+    let digits_and_points = mantissa.chars().all(|c| c.is_ascii_digit() || c == '.');
+    if !digits_and_points || mantissa.matches('.').count() > 1 || !mantissa.chars().any(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    if let Some(exp) = exponent {
+        let exp = exp.strip_prefix(['+', '-']).unwrap_or(exp);
+        let ok = exp.chars().all(|c| c.is_ascii_digit())
+            && (1..=4).contains(&exp.len())
+            && (exp.len() < 4 || exp.as_bytes()[0] <= b'2');
+        if !ok {
+            return None;
+        }
+    }
+    let value: f64 = text.parse().ok()?;
+    if !value.is_finite() {
+        return None;
+    }
+    let has_point_or_exponent = mantissa.contains('.') || exponent.is_some();
+    if !has_point_or_exponent {
+        if value.abs() > 999_999_999_999_999.0 {
+            return None;
+        }
+        if let Ok(int) = text.parse::<i64>() {
+            return Some(Value::Int(int));
+        }
+    }
+    Some(Value::Float(value))
+}
+
 pub fn read_csv_with<R: Read>(mut reader: R, opts: CsvOptions) -> csv::Result<Vec<Vec<Value>>> {
     opts.validate()?;
     let mut bytes = Vec::new();
@@ -260,7 +313,7 @@ pub fn read_csv_with<R: Read>(mut reader: R, opts: CsvOptions) -> csv::Result<Ve
     let mut grid = Vec::new();
     for record in rdr.records() {
         let record = record?;
-        grid.push(record.iter().map(|f| Value::Str(f.to_string())).collect());
+        grid.push(record.iter().map(bind_field).collect());
     }
     Ok(grid)
 }
@@ -269,6 +322,32 @@ pub fn read_csv_with<R: Read>(mut reader: R, opts: CsvOptions) -> csv::Result<Ve
 mod tests {
     use super::*;
     use crate::column::ColumnKind;
+
+    #[test]
+    fn csv_fields_bind_like_phpspreadsheet_default_value_binder() {
+        let int = |i| Value::Int(i);
+        let float = |f| Value::Float(f);
+        assert_eq!(bind_field(""), Value::Null);
+        assert_eq!(bind_field("1"), int(1));
+        assert_eq!(bind_field("+5"), int(5));
+        assert_eq!(bind_field("-0"), int(0));
+        assert_eq!(bind_field("1.0"), float(1.0));
+        assert_eq!(bind_field("0.5"), float(0.5));
+        assert_eq!(bind_field("1e3"), float(1000.0));
+        assert_eq!(bind_field("1e-3"), float(0.001));
+        assert_eq!(bind_field("5e100"), float(5e100));
+        assert_eq!(bind_field("123456789012345"), int(123_456_789_012_345));
+        // Leading zeros, 16+ digits without a point, and non-numbers stay text.
+        assert_eq!(bind_field("007"), Value::Str("007".into()));
+        assert_eq!(bind_field("0e5"), Value::Str("0e5".into()));
+        assert_eq!(bind_field("1234567890123456"), Value::Str("1234567890123456".into()));
+        assert_eq!(bind_field("1e1000"), Value::Str("1e1000".into()));
+        assert_eq!(bind_field(" 1"), Value::Str(" 1".into()));
+        assert_eq!(bind_field("1,5"), Value::Str("1,5".into()));
+        assert_eq!(bind_field("+-1"), Value::Str("+-1".into()));
+        assert_eq!(bind_field("."), Value::Str(".".into()));
+        assert_eq!(bind_field("1e5000"), Value::Str("1e5000".into()));
+    }
 
     #[test]
     fn line_ending_follows_option_and_platform_default() {

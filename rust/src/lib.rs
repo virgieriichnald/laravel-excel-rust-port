@@ -19,6 +19,7 @@ pub mod html_export;
 pub mod html_import;
 pub mod ods_export;
 pub mod import;
+pub mod model_import;
 pub mod rich_import;
 pub mod rich_text;
 pub mod row;
@@ -29,6 +30,7 @@ pub mod value;
 pub mod xls_export;
 mod xls_formula;
 mod xls_functions;
+pub mod xls_links;
 pub mod xlsx_io;
 pub mod ods_import;
 
