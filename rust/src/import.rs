@@ -35,6 +35,8 @@ pub enum ImportError {
     UnsupportedRule(String),
     Csv(csv::Error),
     Xlsx(XlsxIoError),
+    /// The ODS file could not be read (not a zip, no `content.xml`, or malformed XML).
+    Ods(String),
 }
 
 /// Which sheet an import reads: by 0-based index or by name (`WithMultipleSheets` keys).
@@ -150,7 +152,13 @@ pub fn import_bytes(
     match format {
         Format::Csv => import_grid(&csv_io::read_csv_with(bytes, import.csv_options())?, import),
         // The whole document is one sheet (PhpSpreadsheet's HTML reader loads every table into sheet 0).
-        Format::Ods => Err(ImportError::FormatNotSupported("ods")),
+        Format::Ods => {
+            let sheets = crate::ods_import::read_ods_sheets(bytes).map_err(|e| ImportError::Ods(e.0))?;
+            let Some((_, grid)) = sheets.first() else {
+                return Err(ImportError::Ods("workbook has no sheets".into()));
+            };
+            import_grid(grid, import)
+        }
         Format::Pdf => Err(ImportError::FormatNotSupported("pdf")),
         Format::Html => import_grid(&crate::html_import::read_html_grid(&String::from_utf8_lossy(bytes)), import),
         // The first sheet, with its hyperlinks (for `Hyperlink` columns reading the URL or tooltip).
@@ -264,7 +272,11 @@ pub fn import_workbook_with_events(
             (vec![(String::new(), csv_io::read_csv_with(bytes, opts)?)], vec![Vec::new()])
         }
         Format::Html => (vec![(String::new(), crate::html_import::read_html_grid(&String::from_utf8_lossy(bytes)))], vec![Vec::new()]),
-        Format::Ods => return Err(ImportError::FormatNotSupported("ods")),
+        Format::Ods => {
+            let sheets = crate::ods_import::read_ods_sheets(bytes).map_err(|e| ImportError::Ods(e.0))?;
+            let links = sheets.iter().map(|_| Vec::new()).collect();
+            (sheets, links)
+        }
         Format::Pdf => return Err(ImportError::FormatNotSupported("pdf")),
         Format::Xlsx => xlsx_io::read_xlsx_sheets_with_links(bytes)?,
     };

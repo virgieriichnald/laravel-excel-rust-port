@@ -997,3 +997,26 @@ Deviasi yang tersisa:
 - Impor PDF tidak didukung (`FormatNotSupported`).
 
 Hasil: tes Rust 128 lulus, clippy 0 warning.
+
+## 39. Impor ODS (`Excel::import` dengan file `.ods`)
+
+Hasil: `rust/src/ods_import.rs` membaca `content.xml` dari paket ODS dengan `quick-xml`. Nilainya mengikuti yang dikembalikan Laravel `toArray`, bukan nilai mentah reader PhpSpreadsheet. `ImportError::FormatNotSupported("ods")` diganti dengan pembaca ini, dan error baca memakai `ImportError::Ods`.
+
+Aturan nilai (dari probe Laravel, lihat tabel di modul):
+- boolean menjadi `Bool`; angka (float, persen, mata uang) menjadi `Int` jika utuh, selain itu `Float`;
+- tanggal (`date-value`) menjadi nomor serial Excel (`2023-01-15` jadi `44941`); waktu (`time-value`) menjadi pecahan hari (`PT12H` jadi `0.5`);
+- teks: paragraf digabung dengan `\n`, `text:s` menjadi spasi, `text:line-break` menjadi `\n`, `text:tab` tidak menambah apa-apa (perilaku PhpSpreadsheet yang dibaca Laravel);
+- formula menjadi teks formula, bukan nilai hasil hitung. Formula dibalik ke sintaks Excel lewat `formula_from_ods`, port `Reader\Ods\FormulaTranslator::convertToExcelFormulaValue`;
+- sel kosong menjadi `Null`. Baris dan kolom diisi sampai lebar terlebar, dan baris serta sel kosong di akhir dibuang.
+
+Verifikasi:
+- Empat file ODS dibaca Laravel (`Excel::import` memakai `ToArray`) dan dibaca Rust, lalu dibandingkan sel demi sel dengan pengecekan tipe yang ketat: `manual_types.ods` (tanggal, waktu, persen, mata uang, spasi, tab, baris baru, teks multi-paragraf, pengulangan sel dan baris, formula), `php_types.ods`, dan `php_formulas.ods`. Totalnya 66 sel, tanpa perbedaan.
+- 42 kasus balik formula dibandingkan dengan `FormulaTranslator` PHP langsung (tes `formulas_read_back_like_phpspreadsheet`).
+- Roundtrip: ekspor ODS Rust lalu impor Rust menghasilkan nilai yang sama.
+- Tes Rust 132 lulus, clippy 0 warning.
+
+Deviasi dan yang belum:
+- Laravel memberi `int` untuk angka utuh dari ODS. Impor XLSX di Rust memakai `Float` untuk semua angka (`Data::Float`), jadi keduanya tidak konsisten. Perlu dicek di impor XLSX terhadap Laravel.
+- Sheet kosong (`<table:table/>`) dipertahankan sebagai sheet tanpa baris. Belum dibandingkan dengan Laravel.
+- Nilai tanggal hanya dikonversi dari `date-value`. Tanggal yang ditulis dengan format lain tidak diuji.
+- Formula dengan nama terdefinisi (`$$`) tidak diuji, karena ekspor Laravel-Excel tidak membuatnya.

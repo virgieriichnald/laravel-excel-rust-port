@@ -13,7 +13,7 @@ Port Rust dari [maatwebsite/excel](https://github.com/Maatwebsite/Laravel-Excel)
 
 ```bash
 cd rust
-cargo test          # 128 tes unit
+cargo test          # 132 tes unit
 cargo clippy --all-targets
 ```
 
@@ -28,6 +28,7 @@ Verifikasi terhadap PHP butuh PHP 8.3 dan dependency Composer. `verification/php
 - Rich text: ekspor HTML ke rich text (30 kasus, readback sama dengan PHP), impor rich text dengan entitas HTML 4.01 (253 nama), warna tema dan indexed.
 - Komentar kolom (`comment()`): 8 sel dibaca identik dengan PHP.
 - Proteksi sheet (dengan dan tanpa password), page break, dan print area (satu rentang).
+- Impor ODS (`Excel::import`): nilai sesuai `toArray` Laravel (66 sel dibandingkan, tanpa beda), formula dibalik ke sintaks Excel (lihat §39).
 - Ekspor ODS (`Excel::ODS`): nilai, tipe sel, formula (dikonversi ke sintaks ODS seperti `Writer\Ods\Formula`), dan judul sheet. Dua sheet dibaca ulang identik dengan PHP.
 - Ekspor PDF (`Excel::DOMPDF`) lewat `html2pdf-rs` (fork dompdf-rust, dikunci ke commit). Teks dan ukuran halaman sama dengan dompdf; posisi tabel berbeda (lihat §38).
 - Ekspor HTML (`Excel::HTML`): nilai sel dan struktur tabel per sheet, diverifikasi dengan reader HTML PhpSpreadsheet. CSS gaya tidak ditulis.
@@ -39,7 +40,7 @@ Verifikasi terhadap PHP butuh PHP 8.3 dan dependency Composer. `verification/php
 ### Belum dikerjakan
 - **Drawing dan chart.**
 - **Model import:** perlu keputusan, trait persist sendiri atau integrasi `sqlx`.
-- **Impor ODS, impor PDF, dan export/impor XLS (BIFF).**
+- **Impor PDF dan export/impor XLS (BIFF).**
 - **Event selain lifecycle, dan queue driver selain sync.**
 - Break `0` dan `1048576`, serta lebih dari 1023 break unik (lihat §31–32).
 - Password kosong pada proteksi sheet: PHP menulis `CE4B`, Rust menulis tanpa password. Belum diuji di Excel.

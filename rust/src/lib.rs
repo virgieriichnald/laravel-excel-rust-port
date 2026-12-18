@@ -25,6 +25,7 @@ pub mod translit;
 pub mod validation;
 pub mod value;
 pub mod xlsx_io;
+pub mod ods_import;
 
 pub use column::{Column, ColumnKind};
 pub use heading::slug_heading;
