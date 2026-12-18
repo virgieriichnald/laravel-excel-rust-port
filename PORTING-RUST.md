@@ -1280,7 +1280,7 @@ Dikerjakan di siklus ini tetapi dengan deviasi yang tetap:
 - **Scatter.** Sama dengan PHP pada jenis, grouping, legend, judul, dan label series. Rust juga menulis numCache, yang tidak ditulis PhpSpreadsheet, dan sheet dirujuk sebagai `Sales!` bukan `'Sales'!`. Keduanya merujuk sel yang sama.
 
 Belum dikerjakan:
-- **`Int` di atas 2^53** (§34). Rust menulis angka sebagai `f64`, sehingga bilangan bulat di atas 2^53 kehilangan presisi. Belum diuji terhadap PHP.
+- ~~**`Int` di atas 2^53** (§34).~~ Selesai di §55.
 - **Anchor drawing `oneCellAnchor`, dan ukuran chart dengan bottom-right cell.** PHP memakai `oneCellAnchor` dan `setBottomRightPosition`, sedangkan Rust memakai `twoCellAnchor` dengan ukuran piksel. Perlu patch XML pada drawing dan chart.
 - **Chart `bubble` dan kombinasi.** rust_xlsxwriter tidak menyediakannya.
 - **Event `AfterBatch` terhadap `AfterSheet`** (§49). Urutan event tetap berbeda dari Laravel.
@@ -1324,3 +1324,14 @@ Verifikasi:
 Deviasi yang tersisa:
 - Dua sel dengan rich text sama secara isi tetapi beda kasus warna (`#FF0000` dan `#ff0000`) menjadi satu entri SST, karena rust_xlsxwriter mendedupe berdasarkan XML yang sudah ditulis dengan huruf besar. Entri pertama yang menentukan kasusnya, sehingga sel kedua bisa berbeda dari PHP. Belum diuji terhadap PHP; tidak ada cara mengubah kunci dedupe dari luar crate.
 - Warna dari sumber selain HTML (API `RichRun` langsung tanpa `colour_text`) tetap huruf besar.
+
+## 55. Bilangan bulat di atas 999999999999999
+
+PhpSpreadsheet `DefaultValueBinder::dataTypeForValue`: `int` dengan nilai absolut di atas `FIFTEEN_NINES` (999999999999999) ditulis sebagai tipe string, bukan angka. Laravel `fromArray` dan `setCellValue` lewat binder yang sama, jadi bilangan seperti `9007199254740993` disimpan sebagai teks dengan semua digitnya. Rust sebelumnya menulis `i as f64`, sehingga digit terakhir hilang.
+
+Perbaikan: `export::build_sheet` mengubah `Value::Int` di atas batas menjadi `Value::Str` dengan teks yang sama (`binder_int`). Semua format ekspor memakai grid ini: XLSX, XLS, ODS, CSV. Tes unit `integers_above_fifteen_nines_are_text_like_the_value_binder` mengunci batas: 999999999999999 tetap angka, 1000000000000000 menjadi teks, `i64::MIN` menjadi teks, dan `Float` tidak berubah.
+
+Verifikasi (`scratchpad/golden/e2e/bigint_read.php`): lima nilai (`9007199254740993`, `9007199254740992`, `-9007199254740993`, `1234567890123456789`, `999999999999999`) ditulis PHP dan Rust sebagai XLSX dan XLS, lalu dibaca PhpSpreadsheet. Tipe dan nilai identik untuk keempat file. Empat nilai pertama terbaca sebagai string dengan digit lengkap, dan nilai terakhir sebagai angka.
+
+Deviasi:
+- Impor Rust membaca sel teks itu sebagai string (sama dengan PHP). Impor tidak diuji untuk bilangan yang tersimpan sebagai angka di atas batas, karena calamine membacanya sebagai `f64`. Jika file dari luar berisi angka seperti itu, Rust membulatkannya. Cara PHP membaca angka semacam itu belum diuji, jadi ini belum dinyatakan sama.

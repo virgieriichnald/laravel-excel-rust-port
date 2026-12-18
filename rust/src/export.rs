@@ -299,10 +299,19 @@ pub fn build_sheet(export: &dyn Export) -> Result<SheetParts, ExportError> {
     let mut grid: Vec<Vec<Value>> = vec![Vec::new(); start_row.saturating_sub(1)];
     for row in body {
         let mut padded = vec![Value::Null; start_col.saturating_sub(1)];
-        padded.extend(row);
+        padded.extend(row.into_iter().map(binder_int));
         grid.push(padded);
     }
     Ok(SheetParts { grid, links, rich, comments })
+}
+
+/// PhpSpreadsheet's `DefaultValueBinder` gives an integer above 999999999999999 (in absolute value) the string
+/// type, so every digit is kept as text. A number cell would round it to a double (PORTING-RUST.md §55).
+fn binder_int(value: Value) -> Value {
+    match value {
+        Value::Int(i) if i.unsigned_abs() > 999_999_999_999_999 => Value::Str(i.to_string()),
+        other => other,
+    }
 }
 
 /// The value Laravel leaves out of a sheet written without strict null comparison: `null`, `0` (and `-0.0`),
@@ -549,6 +558,15 @@ fn write_grid_csv(grid: &[Vec<Value>], opts: crate::csv_io::CsvOptions) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn integers_above_fifteen_nines_are_text_like_the_value_binder() {
+        assert_eq!(binder_int(Value::Int(999_999_999_999_999)), Value::Int(999_999_999_999_999));
+        assert_eq!(binder_int(Value::Int(-999_999_999_999_999)), Value::Int(-999_999_999_999_999));
+        assert_eq!(binder_int(Value::Int(1_000_000_000_000_000)), Value::Str("1000000000000000".into()));
+        assert_eq!(binder_int(Value::Int(i64::MIN)), Value::Str("-9223372036854775808".into()));
+        assert_eq!(binder_int(Value::Float(1e20)), Value::Float(1e20));
+    }
 
     #[test]
     fn loosely_null_values_are_left_out_unless_strict() {
