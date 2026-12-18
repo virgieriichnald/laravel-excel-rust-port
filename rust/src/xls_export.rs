@@ -2,9 +2,11 @@
 //! `Writer\Xls` does (record order, COLINFO widths in 1/256 character, SST continued every 8224 bytes).
 //! Values, formulas and hyperlinks: cell styles, comments and drawings are not written (PORTING-RUST.md §44, §47, §53).
 
+use crate::style::CellStyle;
 use crate::value::Value;
+use crate::xls_styles::{Styles, CELL_XF};
 use crate::xlsx_io::CellLink;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{Cursor, Write};
 
 /// Excel's limits for BIFF8: 65536 rows, 256 columns, 32767 characters per cell.
@@ -20,6 +22,9 @@ const EOF: u16 = 0x000A;
 const WINDOW1: u16 = 0x003D;
 const FONT: u16 = 0x0031;
 const XF: u16 = 0x00E0;
+const FORMAT: u16 = 0x041E;
+const PALETTE: u16 = 0x0092;
+const BLANK: u16 = 0x0201;
 const STYLE: u16 = 0x0293;
 const BOUNDSHEET: u16 = 0x0085;
 const SST: u16 = 0x00FC;
@@ -45,9 +50,6 @@ const HLINK_FILE_OR_URL: u32 = 0x03;
 /// The width PhpSpreadsheet gives a column of the Calibri 11 default font.
 const DEFAULT_COL_WIDTH: f64 = 9.140_625;
 
-/// The XF index of the default cell format (PhpSpreadsheet's first non-style XF). Style XFs are 0 to 14.
-const CELL_XF: u16 = 15;
-
 /// A sheet to write: its title (already cleaned by the caller), its values (`grid[0]` is row 1) and its
 /// column widths in characters, by 1-based column.
 pub struct XlsSheet {
@@ -58,6 +60,10 @@ pub struct XlsSheet {
     pub links: Vec<CellLink>,
     /// The top-left cell of the scrolling region, 1-based (row, column). `(1, 1)` freezes nothing.
     pub freeze: Option<(usize, usize)>,
+    /// Cell styles by 1-based (row, column), merged as the XLSX writer merges them (`xlsx_io::cell_styles_of`).
+    pub cell_styles: BTreeMap<(usize, usize), CellStyle>,
+    /// The number format of each 1-based column; a later entry for a column wins.
+    pub column_formats: Vec<(usize, String)>,
 }
 
 /// Writes the workbook as an XLS file. Errors name what Excel cannot store.
@@ -76,23 +82,30 @@ pub fn write_xls(sheets: &[XlsSheet]) -> Result<Vec<u8>, String> {
 /// The `Workbook` stream: globals (with the shared string table), then one substream per sheet.
 fn workbook_stream(sheets: &[XlsSheet]) -> Result<Vec<u8>, String> {
     let mut sst = Sst::default();
+    let mut styles = Styles::new();
     let mut bodies = Vec::with_capacity(sheets.len());
     for sheet in sheets {
-        bodies.push(sheet_body(sheet, &mut sst)?);
+        bodies.push(sheet_body(sheet, &mut sst, &mut styles)?);
     }
 
     let mut head = Vec::new();
     record(&mut head, BOF, &bof(0x0005));
     record(&mut head, WINDOW1, &window1());
-    for _ in 0..5 {
-        // Excel skips font 4 when reading, so the default font is repeated there.
-        record(&mut head, FONT, &font());
+    for data in styles.font_records() {
+        record(&mut head, FONT, &data);
+    }
+    for data in styles.format_records() {
+        record(&mut head, FORMAT, &data);
     }
     for _ in 0..15 {
         record(&mut head, XF, &xf(0xFFF5));
     }
     record(&mut head, XF, &xf(0x0001));
+    for data in styles.xf_records() {
+        record(&mut head, XF, &data);
+    }
     record(&mut head, STYLE, &[0x00, 0x80, 0x00, 0xFF]);
+    record(&mut head, PALETTE, &styles.palette_record());
 
     // BOUNDSHEET records hold the absolute stream position of each sheet. Their size does not depend on the
     // position, so they are sized first and then written with the real positions.
@@ -120,7 +133,7 @@ fn workbook_stream(sheets: &[XlsSheet]) -> Result<Vec<u8>, String> {
 }
 
 /// One sheet's substream: BOF, column widths, dimensions, window, the cells, EOF.
-fn sheet_body(sheet: &XlsSheet, sst: &mut Sst) -> Result<Vec<u8>, String> {
+fn sheet_body(sheet: &XlsSheet, sst: &mut Sst, styles: &mut Styles) -> Result<Vec<u8>, String> {
     if sheet.grid.len() > MAX_ROWS {
         return Err(format!("sheet \"{}\" has more than {} rows", sheet.title, MAX_ROWS));
     }
@@ -185,37 +198,54 @@ fn sheet_body(sheet: &XlsSheet, sst: &mut Sst) -> Result<Vec<u8>, String> {
         record(&mut out, SELECTION, &selection);
     }
 
-    for (r, row) in sheet.grid.iter().enumerate() {
-        for (c, value) in row.iter().enumerate() {
+    // The number format of a column, by 1-based column (a later entry wins, as in the XLSX writer).
+    let column_format: HashMap<usize, &str> = sheet
+        .column_formats
+        .iter()
+        .filter(|(c, _)| (1..=MAX_COLS).contains(c))
+        .map(|(c, code)| (*c, code.as_str()))
+        .collect();
+    // Styled cells, and the cells of a formatted column up to the widest data row (PhpSpreadsheet formats the
+    // whole column, empty cells included), are written as BLANK records when they hold no value.
+    let mut styled: std::collections::BTreeSet<(usize, usize)> = sheet.cell_styles.keys().copied().collect();
+    for &col in column_format.keys().filter(|&&c| c <= max_cols) {
+        for row in 1..=sheet.grid.len() {
+            styled.insert((row, col));
+        }
+    }
+    let last_row = sheet.grid.len().max(styled.iter().next_back().map_or(0, |&(r, _)| r));
+    let xf_at = |row1: usize, col1: usize, styles: &mut Styles| -> Result<u16, String> {
+        let style = sheet.cell_styles.get(&(row1, col1));
+        let format = style.and_then(|s| s.number_format.as_deref()).or(column_format.get(&col1).copied());
+        let default = CellStyle::default();
+        styles.xf_for(style.unwrap_or(&default), format)
+    };
+    for r in 0..last_row {
+        let row1 = r + 1;
+        // The row's cells in column order: values, then blank styled cells where no value is.
+        let mut cells: BTreeMap<usize, Option<&Value>> = BTreeMap::new();
+        if let Some(row) = sheet.grid.get(r) {
+            for (c, value) in row.iter().enumerate() {
+                if *value != Value::Null {
+                    cells.insert(c, Some(value));
+                }
+            }
+        }
+        for &(_, col1) in styled.range((row1, 0)..(row1 + 1, 0)) {
+            cells.entry(col1 - 1).or_insert(None);
+        }
+        for (c, value) in cells {
+            let xf = xf_at(row1, c + 1, styles)?;
             let (row16, col16) = (r as u16, c as u16);
             match value {
-                Value::Null => {}
-                Value::Bool(b) => {
-                    let mut data = Vec::with_capacity(8);
+                None => {
+                    let mut data = Vec::with_capacity(6);
                     data.extend_from_slice(&row16.to_le_bytes());
                     data.extend_from_slice(&col16.to_le_bytes());
-                    data.extend_from_slice(&CELL_XF.to_le_bytes());
-                    data.extend_from_slice(&[u8::from(*b), 0]);
-                    record(&mut out, BOOLERR, &data);
+                    data.extend_from_slice(&xf.to_le_bytes());
+                    record(&mut out, BLANK, &data);
                 }
-                Value::Int(i) => number(&mut out, row16, col16, *i as f64)?,
-                Value::Float(f) => number(&mut out, row16, col16, *f)?,
-                Value::Str(s) => {
-                    if let Some(tokens) = formula_tokens(s) {
-                        formula(&mut out, row16, col16, &tokens);
-                        continue;
-                    }
-                    if utf16_len(s) > MAX_CHARS {
-                        return Err(format!("a cell has more than {} characters", MAX_CHARS));
-                    }
-                    let index = sst.index_of(s);
-                    let mut data = Vec::with_capacity(10);
-                    data.extend_from_slice(&row16.to_le_bytes());
-                    data.extend_from_slice(&col16.to_le_bytes());
-                    data.extend_from_slice(&CELL_XF.to_le_bytes());
-                    data.extend_from_slice(&index.to_le_bytes());
-                    record(&mut out, LABELSST, &data);
-                }
+                Some(value) => write_value(&mut out, sst, row16, col16, value, xf)?,
             }
         }
     }
@@ -227,6 +257,40 @@ fn sheet_body(sheet: &XlsSheet, sst: &mut Sst) -> Result<Vec<u8>, String> {
     }
     record(&mut out, EOF, &[]);
     Ok(out)
+}
+
+/// The record of one value cell: a BOOLERR, NUMBER, FORMULA or LABELSST record, with its XF.
+fn write_value(out: &mut Vec<u8>, sst: &mut Sst, row16: u16, col16: u16, value: &Value, xf: u16) -> Result<(), String> {
+    match value {
+        Value::Null => {}
+        Value::Bool(b) => {
+            let mut data = Vec::with_capacity(8);
+            data.extend_from_slice(&row16.to_le_bytes());
+            data.extend_from_slice(&col16.to_le_bytes());
+            data.extend_from_slice(&xf.to_le_bytes());
+            data.extend_from_slice(&[u8::from(*b), 0]);
+            record(out, BOOLERR, &data);
+        }
+        Value::Int(i) => number(out, row16, col16, *i as f64, xf)?,
+        Value::Float(f) => number(out, row16, col16, *f, xf)?,
+        Value::Str(s) => {
+            if let Some(tokens) = formula_tokens(s) {
+                formula(out, row16, col16, &tokens, xf);
+                return Ok(());
+            }
+            if utf16_len(s) > MAX_CHARS {
+                return Err(format!("a cell has more than {} characters", MAX_CHARS));
+            }
+            let index = sst.index_of(s);
+            let mut data = Vec::with_capacity(10);
+            data.extend_from_slice(&row16.to_le_bytes());
+            data.extend_from_slice(&col16.to_le_bytes());
+            data.extend_from_slice(&xf.to_le_bytes());
+            data.extend_from_slice(&index.to_le_bytes());
+            record(out, LABELSST, &data);
+        }
+    }
+    Ok(())
 }
 
 /// One `HLINK` record for a cell. PhpSpreadsheet writes every URL this way, including `internal:` ones:
@@ -262,11 +326,11 @@ fn formula_tokens(text: &str) -> Option<Vec<u8>> {
 }
 
 /// A FORMULA record. The cached result is 0, as nothing is calculated when the file is written.
-fn formula(out: &mut Vec<u8>, row: u16, col: u16, tokens: &[u8]) {
+fn formula(out: &mut Vec<u8>, row: u16, col: u16, tokens: &[u8], xf: u16) {
     let mut data = Vec::with_capacity(22 + tokens.len());
     data.extend_from_slice(&row.to_le_bytes());
     data.extend_from_slice(&col.to_le_bytes());
-    data.extend_from_slice(&CELL_XF.to_le_bytes());
+    data.extend_from_slice(&xf.to_le_bytes());
     data.extend_from_slice(&0f64.to_le_bytes());
     data.extend_from_slice(&0x0003u16.to_le_bytes()); // option flags, as PhpSpreadsheet writes them
     data.extend_from_slice(&0u32.to_le_bytes());
@@ -275,14 +339,14 @@ fn formula(out: &mut Vec<u8>, row: u16, col: u16, tokens: &[u8]) {
     record(out, FORMULA, &data);
 }
 
-fn number(out: &mut Vec<u8>, row: u16, col: u16, value: f64) -> Result<(), String> {
+fn number(out: &mut Vec<u8>, row: u16, col: u16, value: f64, xf: u16) -> Result<(), String> {
     if !value.is_finite() {
         return Err("a cell holds a number that Excel cannot store (NAN or INF)".to_string());
     }
     let mut data = Vec::with_capacity(14);
     data.extend_from_slice(&row.to_le_bytes());
     data.extend_from_slice(&col.to_le_bytes());
-    data.extend_from_slice(&CELL_XF.to_le_bytes());
+    data.extend_from_slice(&xf.to_le_bytes());
     data.extend_from_slice(&value.to_le_bytes());
     record(out, NUMBER, &data);
     Ok(())
@@ -326,19 +390,6 @@ fn window2(frozen: bool) -> Vec<u8> {
     data
 }
 
-/// Calibri 11pt, PhpSpreadsheet's default font (`FONT` record).
-fn font() -> Vec<u8> {
-    let mut data = Vec::new();
-    data.extend_from_slice(&220u16.to_le_bytes()); // height in 1/20 point
-    data.extend_from_slice(&0u16.to_le_bytes()); // option flags
-    data.extend_from_slice(&0x7FFFu16.to_le_bytes()); // colour: automatic
-    data.extend_from_slice(&400u16.to_le_bytes()); // weight: normal
-    data.extend_from_slice(&0u16.to_le_bytes()); // escapement
-    data.extend_from_slice(&[0, 2, 0, 0]); // underline, family (swiss), charset, reserved
-    data.extend_from_slice(&short_string("Calibri"));
-    data
-}
-
 /// An XF record of 20 bytes: font 0, format 0, the protection/parent word, and no borders or pattern.
 fn xf(protection_and_parent: u16) -> Vec<u8> {
     let mut data = Vec::with_capacity(20);
@@ -360,7 +411,7 @@ fn boundsheet(position: u32, name: &str) -> Vec<u8> {
 }
 
 /// A ShortXLUnicodeString: one-byte length, option flags (bit 0 = 16-bit characters), characters.
-fn short_string(text: &str) -> Vec<u8> {
+pub(crate) fn short_string(text: &str) -> Vec<u8> {
     let (flags, chars) = encode(text);
     let mut out = Vec::with_capacity(2 + chars.len());
     out.push(text.chars().count().min(255) as u8);
@@ -460,7 +511,15 @@ mod tests {
     use super::*;
 
     fn sheet(title: &str, grid: Vec<Vec<Value>>) -> XlsSheet {
-        XlsSheet { title: title.into(), grid, column_widths: Vec::new(), links: Vec::new(), freeze: None }
+        XlsSheet {
+            title: title.into(),
+            grid,
+            column_widths: Vec::new(),
+            links: Vec::new(),
+            freeze: None,
+            cell_styles: BTreeMap::new(),
+            column_formats: Vec::new(),
+        }
     }
 
     #[test]
@@ -577,7 +636,7 @@ mod tests {
             let mut s = sheet("One", vec![vec![Value::Str("a".into())]]);
             s.freeze = freeze;
             let mut sst = Sst::default();
-            let body = sheet_body(&s, &mut sst).unwrap();
+            let body = sheet_body(&s, &mut sst, &mut Styles::new()).unwrap();
             let mut found = Vec::new();
             let mut at = 0;
             while at + 4 <= body.len() {

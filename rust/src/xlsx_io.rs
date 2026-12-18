@@ -244,20 +244,7 @@ pub fn write_sheet_specs(specs: &[SheetSpec]) -> Result<Vec<u8>, XlsxIoError> {
         // cells, so empty cells are styled only up to the widest data row (deviation, see PORTING-RUST.md).
         let highest_row = spec.grid.len();
         let data_width = spec.grid.iter().map(|r| r.len()).max().unwrap_or(0);
-        // Last used column of a 1-based row (0 when empty), for whole-row styles.
-        let row_last_col = |row: usize| -> usize {
-            spec.grid.get(row.wrapping_sub(1)).map_or(0, |cells| {
-                cells.iter().rposition(|v| *v != Value::Null).map_or(0, |i| i + 1)
-            })
-        };
-        // WithStyles, merged per cell in declaration order (PhpSpreadsheet applyFromArray).
-        let mut cell_styles: BTreeMap<(usize, usize), CellStyle> = BTreeMap::new();
-        for (range, style) in &spec.styles {
-            let bounds = range.bounds(row_last_col);
-            for (r, c) in range.cells(highest_row, data_width, row_last_col) {
-                cell_styles.entry((r, c)).or_default().merge(&style.for_cell(bounds, r, c));
-            }
-        }
+        let cell_styles = cell_styles_of(&spec.grid, &spec.styles);
 
         // The format of one cell (0-based): the column's number format, with the cell's style on top,
         // because a style attribute overrides the column format where both apply.
@@ -611,6 +598,27 @@ fn add_to_parts(bytes: &[u8], patches: &[(String, String)]) -> Result<Vec<u8>, X
             .ok_or_else(|| XlsxIoError::Read(format!("no end of worksheet in {name}")))?;
         Ok(Some(format!("{}{}{}", &xml[..at], element, &xml[at..])))
     })
+}
+
+/// The style of each cell that a `WithStyles` range covers, by 1-based `(row, column)`: the styles of the
+/// ranges merged per cell in declaration order (PhpSpreadsheet `applyFromArray`). Empty cells beyond the data
+/// are styled only up to the widest data row (see the XLSX writer).
+pub fn cell_styles_of(grid: &[Vec<Value>], styles: &[(StyleRange, CellStyle)]) -> BTreeMap<(usize, usize), CellStyle> {
+    let highest_row = grid.len();
+    let data_width = grid.iter().map(|r| r.len()).max().unwrap_or(0);
+    let row_last_col = |row: usize| -> usize {
+        grid.get(row.wrapping_sub(1)).map_or(0, |cells| {
+            cells.iter().rposition(|v| *v != Value::Null).map_or(0, |i| i + 1)
+        })
+    };
+    let mut cell_styles: BTreeMap<(usize, usize), CellStyle> = BTreeMap::new();
+    for (range, style) in styles {
+        let bounds = range.bounds(row_last_col);
+        for (r, c) in range.cells(highest_row, data_width, row_last_col) {
+            cell_styles.entry((r, c)).or_default().merge(&style.for_cell(bounds, r, c));
+        }
+    }
+    cell_styles
 }
 
 /// rust_xlsxwriter writes every rich text colour as `FF` and six digits in uppercase. PhpSpreadsheet writes

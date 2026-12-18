@@ -1128,7 +1128,7 @@ Yang ditemukan dan diperbaiki selama verifikasi:
 
 Deviasi:
 - **Formula ditulis sebagai teks** (diperbarui di §47: formula yang bisa di-encode sekarang ditulis sebagai ptg BIFF8). Sel `=B2*2` terbaca sebagai string `=B2*2` di Rust dan sebagai formula di PHP. Ini satu-satunya selisih pada uji ini.
-- **Gaya, format angka, border, warna, freeze pane, page setup, link, komentar, gambar, dan chart tidak ditulis.** Hanya nilai dan lebar kolom.
+- ~~**Gaya, format angka, border, warna, freeze pane, page setup, link, komentar, gambar, dan chart tidak ditulis.**~~ Gaya, format angka, border, warna, dan freeze pane sudah ditulis (§63, §64). Yang belum: page setup, komentar, gambar, dan chart.
 - **Impor XLS belum ada.** `Format::Xls` di impor memberi `FormatNotSupported("xls")`, sama seperti PDF.
 - **Batas BIFF8** (65536 baris, 256 kolom, 32767 karakter per sel, angka NAN/INF) menghasilkan error. Perilaku PHP pada kasus ini belum diuji.
 - Excel sendiri tidak dipakai untuk membuka file (tidak tersedia di lingkungan ini). Pembacaan dilakukan dengan PhpSpreadsheet dan calamine saja.
@@ -1460,3 +1460,20 @@ Ekspor XLS sekarang menulis freeze pane. Sebelumnya `WithFreezePane` hanya berla
 Verifikasi (`scratchpad/golden/e2e/xls_freeze_probe.php`): PhpSpreadsheet menulis `freezePane` untuk B3, A2, dan A1, lalu membaca kembali `getFreezePane()`. File yang ditulis Rust dibaca dengan cara yang sama: B3 dan A2 terbaca sama dengan PHP. A1 tidak membekukan apa pun di kedua pihak (NULL). Tes `freeze_panes_write_window2_pane_and_selection` mengunci isi record. Tes Rust: 177 lulus, clippy 0 warning.
 
 Deviasi: tidak ada. Record `SCL` (zoom) belum ditulis, karena tidak ada zoom yang diatur dari sisi API.
+
+## 64. Gaya sel pada ekspor XLS
+
+`xls_styles.rs` menulis record `FONT`, `FORMAT`, `XF`, dan `PALETTE`, mengikuti `Writer\Xls` PhpSpreadsheet (`Workbook`, `Font`, `Xf`, `Style\CellBorder`, `Style\CellFill`, `Style\CellAlignment`). Gaya per sel memakai `xlsx_io::cell_styles_of`, sama dengan XLSX. Format kolom (`WithColumnFormatting`) diterapkan ke sel bernilai dan sel kosong sampai baris data terakhir, dan atribut gaya menimpa format kolom.
+
+Isi yang ditulis: tebal, miring, ukuran font, warna font, isian solid, perataan horizontal, wrap, format angka, dan empat sisi border (garis dan warna). Sel kosong yang bergaya ditulis sebagai `BLANK`.
+
+Indeks palet mengikuti PhpSpreadsheet: 56 entri default (slot 8 sampai 63), warna yang tidak ada di palet memakai slot kosong berikutnya. Slot putih (9) dan hitam (8) dicadangkan. Warna isian default adalah putih (`FFFFFF`) dan border tanpa warna adalah hitam, karena PhpSpreadsheet menulis keduanya begitu. Font 4 dilewati, seperti di `Workbook::addFont`.
+
+Verifikasi (`scratchpad/golden/e2e/xls_styles_probe.php`): PhpSpreadsheet menulis sheet yang sama, lalu kedua file dibaca per sel. Delapan sel (A1, A2, A3, B1, B2, B3, C1, C2) sama pada semua atribut: nilai, tebal, miring, ukuran, warna font, jenis isian, warna isian, format angka, perataan, wrap, dan warna serta garis border kiri. Tes unit di `xls_styles`: XF default, font tebal-merah, format mulai dari 164, border dan isian, serta pemakaian ulang palet. Tes Rust: 182 lulus, clippy 0 peringatan.
+
+Deviasi:
+- Perataan vertikal tidak dimodelkan di `CellStyle`. XF ditulis dengan perataan vertikal 0 (atas), seperti sebelumnya.
+- Palet hanya 56 slot. Warna baru yang melewati slot itu menghasilkan galat. PhpSpreadsheet diam-diam memetakannya ke warna default.
+- Urutan slot warna custom tidak sama dengan PhpSpreadsheet (PhpSpreadsheet memakai indeks terakhir yang ditulis, sehingga bisa menimpa slot yang sudah dirujuk). Warna yang terbaca kembali tetap sama.
+- Page setup, komentar, gambar, dan chart belum ditulis.
+

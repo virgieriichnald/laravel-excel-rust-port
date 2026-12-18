@@ -410,13 +410,28 @@ pub fn export_workbook_with_events(
                     ),
                     None => None,
                 };
+                let mut column_formats = Vec::new();
+                for (spec, code) in sheet.column_formats() {
+                    for col in expand(&spec)? {
+                        column_formats.push((col, code.clone()));
+                    }
+                }
+                let mut styles = Vec::new();
+                for (spec, style) in sheet.styles() {
+                    let range = crate::style::parse_range(&spec)
+                        .ok_or_else(|| ExportError::InvalidStyleRange(spec.clone()))?;
+                    styles.push((range, style));
+                }
                 let parts = build_sheet(*sheet)?;
+                let cell_styles = crate::xlsx_io::cell_styles_of(&parts.grid, &styles);
                 xls_sheets.push(crate::xls_export::XlsSheet {
                     title: sheet.title().unwrap_or_default(),
                     grid: parts.grid,
                     column_widths,
                     links: parts.links,
                     freeze,
+                    cell_styles,
+                    column_formats,
                 });
                 on_event(ExportEvent::AfterSheet(i));
             }
