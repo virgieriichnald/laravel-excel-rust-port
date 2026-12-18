@@ -1,6 +1,6 @@
 use crate::style::{CellStyle, StyleRange};
 use crate::value::Value;
-use calamine::{open_workbook_from_rs, Data, Reader, Xlsx};
+use calamine::{open_workbook_from_rs, Data, Range, Reader, Xls, Xlsx};
 use crate::rich_text::RichRun;
 use rust_xlsxwriter::{
     Chart, ChartLegendPosition, ChartRange, ChartType, Color, Format, FormatScript, FormatUnderline, Image, Note,
@@ -570,16 +570,7 @@ pub fn read_xlsx_sheets_with_links(bytes: &[u8]) -> Result<(Sheets, Vec<Vec<Cell
         let range = wb
             .worksheet_range(&name)
             .map_err(|e| XlsxIoError::Read(e.to_string()))?;
-        let (start_row, start_col) = range
-            .start()
-            .map(|(r, c)| (r as usize, c as usize))
-            .unwrap_or((0, 0));
-        let mut grid: Vec<Vec<Value>> = vec![Vec::new(); start_row];
-        for row in range.rows() {
-            let mut line = vec![Value::Null; start_col];
-            line.extend(row.iter().map(data_to_value));
-            grid.push(line);
-        }
+        let mut grid = range_grid(&range);
         place_formulas(&mut wb, &name, &mut grid);
         out.push((name, grid));
     }
@@ -589,7 +580,7 @@ pub fn read_xlsx_sheets_with_links(bytes: &[u8]) -> Result<(Sheets, Vec<Vec<Cell
 /// Puts each formula cell's text in the grid as `=formula`, as Laravel's import reads it (the
 /// formula, not its cached result). Shared formulas are expanded by calamine. A sheet whose
 /// formulas cannot be read keeps its values.
-fn place_formulas(wb: &mut Xlsx<Cursor<Vec<u8>>>, name: &str, grid: &mut Vec<Vec<Value>>) {
+fn place_formulas<RS: std::io::Read + std::io::Seek, W: Reader<RS>>(wb: &mut W, name: &str, grid: &mut Vec<Vec<Value>>) {
     let Ok(formulas) = wb.worksheet_formula(name) else {
         return;
     };
@@ -612,6 +603,36 @@ fn place_formulas(wb: &mut Xlsx<Cursor<Vec<u8>>>, name: &str, grid: &mut Vec<Vec
             line[col_index] = Value::Str(format!("={text}"));
         }
     }
+}
+
+/// A calamine range as a grid (`grid[0]` = worksheet row 1), with the range's offset as empty rows and cells.
+fn range_grid(range: &Range<Data>) -> Vec<Vec<Value>> {
+    let (start_row, start_col) = range
+        .start()
+        .map(|(r, c)| (r as usize, c as usize))
+        .unwrap_or((0, 0));
+    let mut grid: Vec<Vec<Value>> = vec![Vec::new(); start_row];
+    for row in range.rows() {
+        let mut line = vec![Value::Null; start_col];
+        line.extend(row.iter().map(data_to_value));
+        grid.push(line);
+    }
+    grid
+}
+
+/// Reads an XLS workbook (BIFF8) into sheets, as XLSX is read: values, and formula text for formula cells.
+/// Hyperlinks and rich text are not read from XLS, so those cells keep their plain text.
+pub fn read_xls_sheets(bytes: &[u8]) -> Result<Sheets, XlsxIoError> {
+    let mut wb: Xls<Cursor<Vec<u8>>> = Xls::new(Cursor::new(bytes.to_vec())).map_err(|e| XlsxIoError::Read(e.to_string()))?;
+    let names = wb.sheet_names();
+    let mut out = Vec::with_capacity(names.len());
+    for name in names {
+        let range = wb.worksheet_range(&name).map_err(|e| XlsxIoError::Read(e.to_string()))?;
+        let mut grid = range_grid(&range);
+        place_formulas(&mut wb, &name, &mut grid);
+        out.push((name, grid));
+    }
+    Ok(out)
 }
 
 /// Reads the first sheet of an XLSX file into a grid (`grid[0]` = worksheet row 1).
@@ -791,6 +812,33 @@ mod tests {
 
     fn image_path() -> String {
         concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/pixel.png").to_string()
+    }
+
+    #[test]
+    fn xls_round_trip_reads_values_and_rejects_other_files() {
+        use crate::export::{export_workbook, Export, Format};
+        struct Two;
+        impl Export for Two {
+            fn title(&self) -> Option<String> {
+                Some("Data".into())
+            }
+            fn rows(&self) -> Vec<Vec<Value>> {
+                vec![vec![Value::Str("a".into()), Value::Int(3), Value::Float(2.5)], vec![Value::Str("€ x".into()), Value::Bool(true)]]
+            }
+        }
+        let bytes = export_workbook(&[&Two], Format::Xls).unwrap();
+        let sheets = read_xls_sheets(&bytes).unwrap();
+        assert_eq!(sheets.len(), 1);
+        assert_eq!(sheets[0].0, "Data");
+        assert_eq!(
+            sheets[0].1,
+            vec![
+                vec![Value::Str("a".into()), Value::Int(3), Value::Float(2.5)],
+                // The range is rectangular, as for XLSX: the short row is padded with empty cells.
+                vec![Value::Str("€ x".into()), Value::Bool(true), Value::Null],
+            ]
+        );
+        assert!(read_xls_sheets(b"not a workbook").is_err());
     }
 
     #[test]

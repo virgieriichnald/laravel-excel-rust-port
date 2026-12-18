@@ -1151,3 +1151,22 @@ Temuan kedua, juga dari perbandingan itu: boolean di CSV. PhpSpreadsheet menulis
 Tes: `loosely_null_values_are_left_out_unless_strict` (mode longgar dan strict, dengan teks yang diverifikasi di atas).
 
 Catatan: aturan ini berlaku untuk export tanpa `WithColumns`. Jalur `WithColumns` belum diverifikasi dengan PHP secara terpisah pada baris yang berisi nilai kosong.
+
+## 46. Impor XLS (`Excel::import` dengan file `.xls`)
+
+Hasil: `Format::Xls` di impor membaca BIFF8 dengan calamine (`Xls`). `xlsx_io::read_xls_sheets` membentuk grid dengan cara yang sama seperti XLSX (`range_grid`), dan formula dibaca sebagai `=teks` lewat `place_formulas`, yang sekarang generik atas `calamine::Reader`. Catatan §44 tentang "impor XLS belum ada" sudah tidak berlaku.
+
+Verifikasi, dua arah, dengan `Excel::import` Laravel (`ToArray`):
+- File XLS yang dibuat PhpSpreadsheet berisi bilangan bulat besar, desimal, negatif, string dengan spasi di tepi, string Unicode, boolean true dan false, tanggal (45306 dengan format tanggal), jam (0,5), persen (0,25), error `#DIV/0!`, formula `=A1*2`, dan sel kosong. Impor Rust memberi nilai yang sama persis dengan Laravel untuk ketiga baris, termasuk tipe `Int`, `Float`, `Bool`, dan teks error.
+- File XLS yang ditulis Rust (§44), dua sheet, dengan string panjang dan UTF-16. Laravel dan Rust membaca kedua sheet dengan isi yang sama setelah sel kosong di ujung baris dibuang.
+
+Yang ikut dicek: file yang bukan XLS menghasilkan error (`read_xls_sheets` mengembalikan `Err`, dan `import_bytes` memakai `XlsxIoError::Read`).
+
+Deviasi:
+- **Hyperlink tidak dibaca dari XLS.** Calamine tidak menyediakan hyperlink XLS di jalur ini, jadi kolom `Hyperlink` hanya mendapat teks. PhpSpreadsheet membaca hyperlink dari XLS, dan itu belum diverifikasi.
+- **Rich text tidak dibaca dari XLS.** Teks dibaca sebagai teks biasa, sama seperti untuk XLSX yang tidak memerlukannya.
+- **Tanggal dengan sistem 1904** belum diuji. Calamine mengatur epoch, tetapi tidak ada file uji yang memakainya.
+- **Formula** dibaca sebagai teks formula (`=...`), sama dengan XLSX. Perhitungan ulang tidak dilakukan.
+- Komentar dan gambar di file XLS tidak dibaca. Itu sejalan dengan impor XLSX yang juga tidak membacanya.
+
+Tes Rust: `xls_round_trip_reads_values_and_rejects_other_files` (round-trip dari export ke pembaca dan penolakan file bukan XLS).

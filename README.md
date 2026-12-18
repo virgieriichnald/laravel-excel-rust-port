@@ -13,7 +13,7 @@ Port Rust dari [maatwebsite/excel](https://github.com/Maatwebsite/Laravel-Excel)
 
 ```bash
 cd rust
-cargo test          # 146 tes unit
+cargo test          # 147 tes unit
 cargo clippy --all-targets
 ```
 

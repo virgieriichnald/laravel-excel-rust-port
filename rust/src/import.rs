@@ -160,8 +160,14 @@ pub fn import_bytes(
             import_grid(grid, import)
         }
         Format::Pdf => Err(ImportError::FormatNotSupported("pdf")),
-        // XLS import is not ported yet (PORTING-RUST.md §44).
-        Format::Xls => Err(ImportError::FormatNotSupported("xls")),
+        // The first sheet of an XLS file (BIFF8); hyperlinks and rich text are not read from XLS.
+        Format::Xls => {
+            let sheets = xlsx_io::read_xls_sheets(bytes)?;
+            let Some((_, grid)) = sheets.first() else {
+                return Err(XlsxIoError::Read("workbook has no sheets".into()).into());
+            };
+            import_grid(grid, import)
+        }
         Format::Html => import_grid(&crate::html_import::read_html_grid(&String::from_utf8_lossy(bytes)), import),
         // The first sheet, with its hyperlinks (for `Hyperlink` columns reading the URL or tooltip).
         Format::Xlsx => {
@@ -321,8 +327,11 @@ fn read_workbook(
             (sheets, links)
         }
         Format::Pdf => return Err(ImportError::FormatNotSupported("pdf")),
-        // XLS import is not ported yet (PORTING-RUST.md §44).
-        Format::Xls => return Err(ImportError::FormatNotSupported("xls")),
+        Format::Xls => {
+            let sheets = xlsx_io::read_xls_sheets(bytes)?;
+            let links = sheets.iter().map(|_| Vec::new()).collect();
+            (sheets, links)
+        }
         Format::Xlsx => xlsx_io::read_xlsx_sheets_with_links(bytes)?,
     };
 
