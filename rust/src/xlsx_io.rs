@@ -619,32 +619,123 @@ fn add_to_parts(bytes: &[u8], patches: &[(String, String)]) -> Result<Vec<u8>, X
 /// to match its runs in order. When two cells with different colour case share one shared string, the first
 /// cell decides.
 fn patch_rich_colour_case(bytes: &[u8], specs: &[SheetSpec]) -> Result<Vec<u8>, XlsxIoError> {
-    let mut wanted: HashMap<usize, Vec<Option<String>>> = HashMap::new();
+    // (sheet part, A1 reference, shared string index, colours) of each rich cell with a source colour.
+    let mut cells: Vec<(String, String, usize, Vec<Option<String>>)> = Vec::new();
     for (i, spec) in specs.iter().enumerate() {
         if !spec.rich.iter().any(|r| r.runs.iter().any(|run| run.colour_text.is_some())) {
             continue;
         }
-        let cells = shared_string_cells(bytes, &format!("xl/worksheets/sheet{}.xml", i + 1))?;
+        let part = format!("xl/worksheets/sheet{}.xml", i + 1);
+        let index_of = shared_string_cells(bytes, &part)?;
         for rich in &spec.rich {
             if rich.runs.iter().all(|run| run.colour_text.is_none()) {
                 continue;
             }
-            if let Some(&index) = cells.get(&(rich.row, rich.col)) {
-                wanted
-                    .entry(index)
-                    .or_insert_with(|| rich.runs.iter().map(|run| run.colour_text.clone()).collect());
+            if let Some(&index) = index_of.get(&(rich.row, rich.col)) {
+                let reference = rust_xlsxwriter::utility::row_col_to_cell((rich.row - 1) as u32, (rich.col - 1) as u16);
+                let colours = rich.runs.iter().map(|run| run.colour_text.clone()).collect();
+                cells.push((part.clone(), reference, index, colours));
             }
         }
     }
-    if wanted.is_empty() {
+    if cells.is_empty() {
         return Ok(bytes.to_vec());
     }
-    rewrite_parts(bytes, &|name, xml| {
-        if name != "xl/sharedStrings.xml" {
-            return Ok(None);
+    // The first colours seen for a shared string keep its index. A cell with other colours (PhpSpreadsheet writes
+    // `#FF0000` and `#ff0000` as two strings) gets a new entry after the existing ones (PORTING-RUST.md §54).
+    let base = shared_string_count(bytes)?;
+    let mut kept: HashMap<usize, Vec<Option<String>>> = HashMap::new();
+    // New entries: (index of the entry they copy, colours).
+    let mut extra: Vec<(usize, Vec<Option<String>>)> = Vec::new();
+    let mut retarget: HashMap<String, Vec<(String, usize)>> = HashMap::new();
+    for (part, reference, index, colours) in cells {
+        let target = match kept.get(&index) {
+            None => {
+                kept.insert(index, colours);
+                index
+            }
+            Some(first) if *first == colours => index,
+            Some(_) => match extra.iter().position(|(from, c)| *from == index && *c == colours) {
+                Some(k) => base + k,
+                None => {
+                    extra.push((index, colours));
+                    base + extra.len() - 1
+                }
+            },
+        };
+        if target != index {
+            retarget.entry(part).or_default().push((reference, target));
         }
-        Ok(Some(recolour_shared_strings(xml, &wanted)))
+    }
+    rewrite_parts(bytes, &|name, xml| {
+        if name == "xl/sharedStrings.xml" {
+            let mut out = recolour_shared_strings(xml, &kept);
+            if !extra.is_empty() {
+                out = append_shared_strings(&out, &extra);
+            }
+            return Ok(Some(out));
+        }
+        match retarget.get(name) {
+            Some(moves) => {
+                let mut out = xml.to_string();
+                for (reference, index) in moves {
+                    out = retarget_cell(&out, reference, *index);
+                }
+                Ok(Some(out))
+            }
+            None => Ok(None),
+        }
     })
+}
+
+/// The number of shared strings in the table, from its `<si>` elements.
+fn shared_string_count(bytes: &[u8]) -> Result<usize, XlsxIoError> {
+    use std::io::Read;
+    let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|e| XlsxIoError::Read(e.to_string()))?;
+    let mut xml = String::new();
+    if let Ok(mut file) = archive.by_name("xl/sharedStrings.xml") {
+        file.read_to_string(&mut xml).map_err(|e| XlsxIoError::Read(e.to_string()))?;
+    }
+    Ok(xml.matches("<si>").count())
+}
+
+/// Appends a copy of each entry in `extra`, recoloured, and raises `uniqueCount` to match.
+fn append_shared_strings(xml: &str, extra: &[(usize, Vec<Option<String>>)]) -> String {
+    let mut items = String::new();
+    for (from, colours) in extra {
+        if let Some(item) = nth_shared_string(xml, *from) {
+            items.push_str(&recolour_item(item, colours));
+        }
+    }
+    let mut out = xml.replacen("</sst>", &format!("{items}</sst>"), 1);
+    let total = out.matches("<si>").count();
+    if let Some(at) = out.find("uniqueCount=\"") {
+        let value_start = at + "uniqueCount=\"".len();
+        if let Some(close) = out[value_start..].find('"') {
+            let value_end = value_start + close;
+            out.replace_range(value_start..value_end, &total.to_string());
+        }
+    }
+    out
+}
+
+/// The `<si>` element with index `n` in a shared string table.
+fn nth_shared_string(xml: &str, n: usize) -> Option<&str> {
+    xml.match_indices("<si>").nth(n).and_then(|(at, _)| {
+        let close = xml[at..].find("</si>")?;
+        Some(&xml[at..at + close + "</si>".len()])
+    })
+}
+
+/// Points the value of the cell `reference` in a sheet part at shared string `index`.
+fn retarget_cell(xml: &str, reference: &str, index: usize) -> String {
+    let needle = format!("r=\"{reference}\"");
+    let Some(at) = xml.find(&needle) else { return xml.to_string() };
+    let Some(v) = xml[at..].find("<v>").map(|p| at + p) else { return xml.to_string() };
+    let value_start = v + "<v>".len();
+    let Some(close) = xml[value_start..].find("</v>") else { return xml.to_string() };
+    let value_end = value_start + close;
+    format!("{}{}{}", &xml[..value_start], index, &xml[value_end..])
 }
 
 /// The shared string index of each cell of a sheet part, by 1-based `(row, column)`.
@@ -933,6 +1024,48 @@ mod tests {
         assert!(sst.contains("<color rgb=\"ff00Ff00\"/>"), "{sst}");
         assert!(sst.contains("<color rgb=\"FF000000\"/>"), "a run without a source colour keeps the default: {sst}");
         assert!(sst.contains("<color rgb=\"ffff0000\"/>"), "{sst}");
+    }
+
+    #[test]
+    fn colour_case_that_differs_gets_its_own_shared_string() {
+        // PhpSpreadsheet writes `#FF0000` and `#ff0000` as two shared strings (PORTING-RUST.md §54).
+        use crate::rich_text::RichRun;
+        let run = |colour: &str| RichRun {
+            text: "x".into(),
+            color: u32::from_str_radix(colour, 16).ok(),
+            colour_text: Some(colour.to_string()),
+            ..Default::default()
+        };
+        let spec = SheetSpec {
+            title: "S".into(),
+            grid: vec![vec![Value::Str("x".into())], vec![Value::Str("x".into())], vec![Value::Str("x".into())]],
+            rich: vec![
+                CellRich { row: 1, col: 1, runs: vec![run("FF0000")] },
+                CellRich { row: 2, col: 1, runs: vec![run("ff0000")] },
+                CellRich { row: 3, col: 1, runs: vec![run("FF0000")] },
+            ],
+            ..Default::default()
+        };
+        let bytes = write_sheet_specs(&[spec]).unwrap();
+        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(&bytes)).unwrap();
+        let read = |zip: &mut zip::ZipArchive<std::io::Cursor<&Vec<u8>>>, name: &str| {
+            let mut xml = String::new();
+            std::io::Read::read_to_string(&mut zip.by_name(name).unwrap(), &mut xml).unwrap();
+            xml
+        };
+        let sst = read(&mut zip, "xl/sharedStrings.xml");
+        let sheet = read(&mut zip, "xl/worksheets/sheet1.xml");
+        assert_eq!(sst.matches("<si>").count(), 2, "{sst}");
+        assert!(sst.contains("<color rgb=\"ffFF0000\"/>") && sst.contains("<color rgb=\"ffff0000\"/>"), "{sst}");
+        assert!(sst.contains("uniqueCount=\"2\""), "{sst}");
+        let value_of = |reference: &str| {
+            let at = sheet.find(&format!("r=\"{reference}\"")).unwrap();
+            let v = sheet[at..].find("<v>").unwrap() + at + 3;
+            sheet[v..].split("</v>").next().unwrap().to_string()
+        };
+        assert_eq!(value_of("A1"), "0");
+        assert_eq!(value_of("A2"), "1");
+        assert_eq!(value_of("A3"), "0");
     }
 
     #[test]

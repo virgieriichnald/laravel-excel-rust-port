@@ -1322,7 +1322,7 @@ Verifikasi:
 - Tes Rust: 167 lulus. Clippy: 0 peringatan.
 
 Deviasi yang tersisa:
-- Dua sel dengan rich text sama secara isi tetapi beda kasus warna (`#FF0000` dan `#ff0000`) menjadi satu entri SST, karena rust_xlsxwriter mendedupe berdasarkan XML yang sudah ditulis dengan huruf besar. Entri pertama yang menentukan kasusnya, sehingga sel kedua bisa berbeda dari PHP. Belum diuji terhadap PHP; tidak ada cara mengubah kunci dedupe dari luar crate.
+- ~~Dua sel dengan rich text sama secara isi tetapi beda kasus warna menjadi satu entri SST.~~ Selesai di §61.
 - Warna dari sumber selain HTML (API `RichRun` langsung tanpa `colour_text`) tetap huruf besar.
 
 ## 55. Bilangan bulat di atas 999999999999999
@@ -1334,7 +1334,7 @@ Perbaikan: `export::build_sheet` mengubah `Value::Int` di atas batas menjadi `Va
 Verifikasi (`scratchpad/golden/e2e/bigint_read.php`): lima nilai (`9007199254740993`, `9007199254740992`, `-9007199254740993`, `1234567890123456789`, `999999999999999`) ditulis PHP dan Rust sebagai XLSX dan XLS, lalu dibaca PhpSpreadsheet. Tipe dan nilai identik untuk keempat file. Empat nilai pertama terbaca sebagai string dengan digit lengkap, dan nilai terakhir sebagai angka.
 
 Deviasi:
-- Impor Rust membaca sel teks itu sebagai string (sama dengan PHP). Impor tidak diuji untuk bilangan yang tersimpan sebagai angka di atas batas, karena calamine membacanya sebagai `f64`. Jika file dari luar berisi angka seperti itu, Rust membulatkannya. Cara PHP membaca angka semacam itu belum diuji, jadi ini belum dinyatakan sama.
+- Impor angka dari file luar (verifikasi lewat agen, `bigint_import_probe.php`). PhpSpreadsheet membaca integer XLSX `1234567890123456` dan `9007199254740993` sebagai int persis (`Xlsx.php`: `is_numeric` lalu `+= 0`, tanpa batas 15 digit). Rust tidak mengubah angka menjadi teks pada impor. calamine 0.40 membaca `<v>` XLSX selalu sebagai `f64` (`cells_reader.rs:865-867`), lalu `value.rs` mengubah nilai bulat di bawah 2^53 menjadi Int. Akibatnya `9007199254740993` menjadi Float `9007199254740992`, sedangkan PHP menghasilkan int persis. Ini deviasi tetap: presisi hilang di calamine sebelum kode Rust melihat nilainya. Perbaikan butuh pembacaan teks `<v>` mentah di `xlsx_io.rs`, belum dikerjakan. XLS: keduanya menyimpan `f64`, jadi `9007199254740993` dibulatkan ke `9007199254740992` oleh PHP dan Rust. Untuk `1234567890123456`, PHP membaca Float dan Rust membaca Int dengan nilai sama; tipenya beda, nilainya sama.
 
 ## 56. Chart dengan sel kanan-bawah
 
@@ -1424,3 +1424,16 @@ Deviasi:
 - Rust lebih ketat satu karakter dari PHP di 4086. Record PHP untuk 4086 karakter berukuran 8226 byte, sehingga melampaui batas BIFF8. Rust tidak menirunya.
 - Penyebab pemotongan di 4087 ke atas belum dipastikan. Pemindai record BIFF belum dijalankan.
 - Verifikasi di Excel belum dilakukan.
+
+## 61. Entri SST terpisah untuk warna yang beda kasus
+
+PhpSpreadsheet (`Writer\Xlsx\StringTable`) memberi kunci dedupe dari `RichText::getHashCode()`, yang memasukkan hash warna dan case-sensitive. `#FF0000` dan `#ff0000` jadi dua entri SST. Pada §54 Rust menyatukannya karena rust_xlsxwriter mendedupe berdasarkan XML yang sudah ditulis.
+
+Perbaikan (`xlsx_io::patch_rich_colour_case`): setelah `save_to_buffer`, sel dikelompokkan menurut indeks SST dan daftar warnanya. Warna pertama untuk sebuah indeks tetap di indeks itu. Sel dengan daftar warna lain mendapat entri baru di ujung tabel (salinan entri asli yang sudah diwarnai ulang, `append_shared_strings`), lalu atribut `uniqueCount` dinaikkan. Referensi sel di `sheetN.xml` diarahkan ke indeks baru (`retarget_cell`). `count` tidak berubah karena jumlah referensi sel tetap.
+
+Verifikasi:
+- PHP membaca file yang ditulis Rust (`verification/php/sst_case_readback.php`, file `rs_sst_case.xlsx`): A1 `FF0000`, A2 `ff0000`, A3 `FF0000`. Ini sama dengan PhpSpreadsheet untuk `#FF0000`, `#ff0000`, `#FF0000`.
+- Tes `colour_case_that_differs_gets_its_own_shared_string`: dua entri SST, `uniqueCount="2"`, dan sel A2 menunjuk entri kedua.
+- Tes Rust: 175 lulus. Clippy: 0 peringatan.
+
+Deviasi yang tersisa: tidak ada. Rich text dengan warna yang sama persis tetap berbagi satu entri, sama seperti PHP.
