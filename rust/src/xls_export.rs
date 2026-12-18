@@ -28,6 +28,8 @@ const COLINFO: u16 = 0x007D;
 const DEFCOLWIDTH: u16 = 0x0055;
 const DIMENSIONS: u16 = 0x0200;
 const WINDOW2: u16 = 0x023E;
+const PANE: u16 = 0x0041;
+const SELECTION: u16 = 0x001D;
 const NUMBER: u16 = 0x0203;
 const BOOLERR: u16 = 0x0205;
 const LABELSST: u16 = 0x00FD;
@@ -54,6 +56,8 @@ pub struct XlsSheet {
     pub column_widths: Vec<(usize, f64)>,
     /// Hyperlinks, by 1-based row and column. Only the URL is written; the cell keeps its value.
     pub links: Vec<CellLink>,
+    /// The top-left cell of the scrolling region, 1-based (row, column). `(1, 1)` freezes nothing.
+    pub freeze: Option<(usize, usize)>,
 }
 
 /// Writes the workbook as an XLS file. Errors name what Excel cannot store.
@@ -154,7 +158,32 @@ fn sheet_body(sheet: &XlsSheet, sst: &mut Sst) -> Result<Vec<u8>, String> {
     dims.extend_from_slice(&(max_cols as u16).to_le_bytes());
     dims.extend_from_slice(&0u16.to_le_bytes());
     record(&mut out, DIMENSIONS, &dims);
-    record(&mut out, WINDOW2, &window2());
+    let freeze = sheet.freeze.filter(|&(row, col)| row > 1 || col > 1);
+    record(&mut out, WINDOW2, &window2(freeze.is_some()));
+    if let Some((row, col)) = freeze {
+        // PANE, then SELECTION, in the order PhpSpreadsheet writes them (`Writer\Xls\Worksheet`).
+        let (x, y) = ((col - 1) as u16, (row - 1) as u16);
+        // The active pane: the bottom or right pane of the frozen split (`writePanes`).
+        let active: u8 = match (x == 0, y == 0) {
+            (true, true) => 3,
+            (true, false) => 2,
+            (false, true) => 1,
+            (false, false) => 0,
+        };
+        let mut pane = Vec::with_capacity(10);
+        for v in [x, y, y, x, active as u16] {
+            pane.extend_from_slice(&v.to_le_bytes());
+        }
+        record(&mut out, PANE, &pane);
+        // The selection is A1 in the active pane, as PhpSpreadsheet writes it.
+        let mut selection = Vec::with_capacity(15);
+        selection.push(active);
+        for v in [0u16, 0, 0, 1, 0, 0] {
+            selection.extend_from_slice(&v.to_le_bytes());
+        }
+        selection.extend_from_slice(&[0, 0]);
+        record(&mut out, SELECTION, &selection);
+    }
 
     for (r, row) in sheet.grid.iter().enumerate() {
         for (c, value) in row.iter().enumerate() {
@@ -285,9 +314,11 @@ fn window1() -> Vec<u8> {
     data
 }
 
-fn window2() -> Vec<u8> {
+fn window2(frozen: bool) -> Vec<u8> {
     let mut data = Vec::with_capacity(18);
-    data.extend_from_slice(&0x06B6u16.to_le_bytes()); // grbit: gridlines, row/column headers, zeros
+    // grbit: gridlines, row/column headers, zeros, selected and active; bit 3 when panes are frozen.
+    let grbit: u16 = 0x06B6 | if frozen { 0x0008 } else { 0 };
+    data.extend_from_slice(&grbit.to_le_bytes());
     data.extend_from_slice(&0u16.to_le_bytes()); // top row
     data.extend_from_slice(&0u16.to_le_bytes()); // left column
     data.extend_from_slice(&0x0000_0040u32.to_le_bytes()); // header colour
@@ -429,7 +460,7 @@ mod tests {
     use super::*;
 
     fn sheet(title: &str, grid: Vec<Vec<Value>>) -> XlsSheet {
-        XlsSheet { title: title.into(), grid, column_widths: Vec::new(), links: Vec::new() }
+        XlsSheet { title: title.into(), grid, column_widths: Vec::new(), links: Vec::new(), freeze: None }
     }
 
     #[test]
@@ -537,6 +568,39 @@ mod tests {
         };
         assert!(with(4085).is_ok());
         assert!(with(4086).is_err());
+    }
+
+    #[test]
+    fn freeze_panes_write_window2_pane_and_selection() {
+        // PhpSpreadsheet's freezePane('B3') gives PANE x=1, y=2 and the bottom-right pane (0) active (PORTING-RUST.md §63).
+        let records = |freeze: Option<(usize, usize)>| {
+            let mut s = sheet("One", vec![vec![Value::Str("a".into())]]);
+            s.freeze = freeze;
+            let mut sst = Sst::default();
+            let body = sheet_body(&s, &mut sst).unwrap();
+            let mut found = Vec::new();
+            let mut at = 0;
+            while at + 4 <= body.len() {
+                let typ = u16::from_le_bytes([body[at], body[at + 1]]);
+                let len = u16::from_le_bytes([body[at + 2], body[at + 3]]) as usize;
+                found.push((typ, body[at + 4..at + 4 + len].to_vec()));
+                at += 4 + len;
+            }
+            found
+        };
+        let frozen = records(Some((3, 2)));
+        let pane = frozen.iter().find(|(t, _)| *t == PANE).expect("PANE record").1.clone();
+        let words: Vec<u16> = pane.chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        assert_eq!(words, vec![1, 2, 2, 1, 0], "x, y, top row, left column, active pane (0 = bottom right)");
+        let selection = frozen.iter().find(|(t, _)| *t == SELECTION).expect("SELECTION record").1.clone();
+        assert_eq!(selection.len(), 15);
+        assert_eq!(selection[0], 0, "the selection is in the active pane");
+        let window2 = frozen.iter().find(|(t, _)| *t == WINDOW2).unwrap().1.clone();
+        assert_ne!(u16::from_le_bytes([window2[0], window2[1]]) & 0x0008, 0, "fFrozen is set");
+        let plain = records(None);
+        assert!(plain.iter().all(|(t, _)| *t != PANE && *t != SELECTION));
+        let a1 = records(Some((1, 1)));
+        assert!(a1.iter().all(|(t, _)| *t != PANE), "(1, 1) freezes nothing");
     }
 
     #[test]

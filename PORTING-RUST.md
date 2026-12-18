@@ -1452,3 +1452,11 @@ Verifikasi:
 Deviasi:
 - Pemetaan sheet memakai urutan `sheetN.xml`, bukan relasi di `workbook.xml`. Benar untuk file dari Excel, PhpSpreadsheet, dan rust_xlsxwriter, tetapi file dengan urutan part yang tidak biasa bisa salah petak. Dicatat sebagai batasan.
 - XLS tidak diubah: format itu menyimpan `f64`, jadi presisi di atas 2^53 hilang di file itu sendiri.
+
+## 63. Freeze pane pada ekspor XLS
+
+Ekspor XLS sekarang menulis freeze pane. Sebelumnya `WithFreezePane` hanya berlaku di XLSX. Urutan record mengikuti `Writer\Xls\Worksheet`: `WINDOW2` (bit `fFrozen` = 0x0008), lalu `PANE` (x, y, baris atas, kolom kiri, pane aktif), lalu `SELECTION` (A1 di pane aktif). Pane aktif mengikuti `writePanes`: x = 0 dan y = 0 → 3, x = 0 → 2, y = 0 → 1, selain itu 0.
+
+Verifikasi (`scratchpad/golden/e2e/xls_freeze_probe.php`): PhpSpreadsheet menulis `freezePane` untuk B3, A2, dan A1, lalu membaca kembali `getFreezePane()`. File yang ditulis Rust dibaca dengan cara yang sama: B3 dan A2 terbaca sama dengan PHP. A1 tidak membekukan apa pun di kedua pihak (NULL). Tes `freeze_panes_write_window2_pane_and_selection` mengunci isi record. Tes Rust: 177 lulus, clippy 0 warning.
+
+Deviasi: tidak ada. Record `SCL` (zoom) belum ditulis, karena tidak ada zoom yang diatur dari sisi API.

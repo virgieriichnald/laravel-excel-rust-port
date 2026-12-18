@@ -403,12 +403,20 @@ pub fn export_workbook_with_events(
                         column_widths.push((col, width));
                     }
                 }
+                let freeze = match sheet.freeze_pane() {
+                    Some(cell) => Some(
+                        crate::column_ref::parse_cell(&cell)
+                            .ok_or_else(|| ExportError::InvalidFreezePane(cell.clone()))?,
+                    ),
+                    None => None,
+                };
                 let parts = build_sheet(*sheet)?;
                 xls_sheets.push(crate::xls_export::XlsSheet {
                     title: sheet.title().unwrap_or_default(),
                     grid: parts.grid,
                     column_widths,
                     links: parts.links,
+                    freeze,
                 });
                 on_event(ExportEvent::AfterSheet(i));
             }
