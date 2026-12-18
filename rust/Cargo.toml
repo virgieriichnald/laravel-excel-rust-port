@@ -7,6 +7,7 @@ license = "MIT"
 
 [dependencies]
 calamine = "0.40.0"
+cfb = "0.17"
 csv = "1"
 quick-xml = "0.42"
 rust_xlsxwriter = "0.106.0"

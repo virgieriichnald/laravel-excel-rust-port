@@ -160,6 +160,8 @@ pub fn import_bytes(
             import_grid(grid, import)
         }
         Format::Pdf => Err(ImportError::FormatNotSupported("pdf")),
+        // XLS import is not ported yet (PORTING-RUST.md §44).
+        Format::Xls => Err(ImportError::FormatNotSupported("xls")),
         Format::Html => import_grid(&crate::html_import::read_html_grid(&String::from_utf8_lossy(bytes)), import),
         // The first sheet, with its hyperlinks (for `Hyperlink` columns reading the URL or tooltip).
         Format::Xlsx => {
@@ -319,6 +321,8 @@ fn read_workbook(
             (sheets, links)
         }
         Format::Pdf => return Err(ImportError::FormatNotSupported("pdf")),
+        // XLS import is not ported yet (PORTING-RUST.md §44).
+        Format::Xls => return Err(ImportError::FormatNotSupported("xls")),
         Format::Xlsx => xlsx_io::read_xlsx_sheets_with_links(bytes)?,
     };
 

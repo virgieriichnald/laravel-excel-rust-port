@@ -17,6 +17,8 @@ pub enum Format {
     Html,
     /// `Excel::ODS`: an OpenDocument spreadsheet (see `ods_export`).
     Ods,
+    /// `Excel::XLS`: a BIFF8 workbook in a compound file (see `xls_export`).
+    Xls,
     /// `Excel::DOMPDF`: the HTML export rendered to PDF by `html2pdf-rs` (a dompdf port).
     Pdf,
 }
@@ -39,6 +41,8 @@ pub enum ExportError {
     InvalidChartPosition(String),
     /// A chart series' range is not a cell or a cell range (e.g. `"B2:"`).
     InvalidChartRange(String),
+    /// The XLS writer refused the workbook (a limit of BIFF8 or a compound-file error).
+    Xls(String),
     /// A print area that is not `A1:B2` (one range, two cell references, no `$`, ordered).
     InvalidPrintArea(String),
     /// A `WithPageBreaks` row that Excel cannot hold (must be below 1048576).
@@ -141,6 +145,13 @@ pub trait Export {
         Vec::new()
     }
 
+    /// `WithStrictNullComparison`: when false (the default), a value written without `WithColumns` is
+    /// skipped when it equals null loosely (`$value != null` in Laravel's `Sheet::append`), so `0`, `false`
+    /// and `""` leave the cell empty. `WithColumns` writes every value.
+    fn strict_null_comparison(&self) -> bool {
+        false
+    }
+
     /// `WithCharts`: charts on the sheet (XLSX only).
     fn charts(&self) -> Vec<crate::chart::Chart> {
         Vec::new()
@@ -235,12 +246,17 @@ pub fn build_sheet(export: &dyn Export) -> Result<SheetParts, ExportError> {
         None => export.headings(),
     };
 
+    // Without WithColumns, Laravel's append() writes only values that are not loosely null (see
+    // `Export::strict_null_comparison`); the headings go through the same call.
+    let loose_nulls = columns.is_none() && !export.strict_null_comparison();
+    let keep = |v: Value| if loose_nulls { loosely_null_as_empty(v) } else { v };
+
     let mut body: Vec<Vec<Value>> = Vec::new();
     let mut links: Vec<xlsx_io::CellLink> = Vec::new();
     let mut rich: Vec<xlsx_io::CellRich> = Vec::new();
     let mut comments: Vec<xlsx_io::CellComment> = Vec::new();
     if let Some(h) = headings {
-        body.push(h.into_iter().map(Value::Str).collect());
+        body.push(h.into_iter().map(|s| keep(Value::Str(s))).collect());
     }
     for row in export.rows() {
         let body_index = body.len();
@@ -273,7 +289,7 @@ pub fn build_sheet(export: &dyn Export) -> Result<SheetParts, ExportError> {
                 }
                 out
             }
-            None => export.map(row),
+            None => export.map(row).into_iter().map(keep).collect(),
         };
         body.push(row);
     }
@@ -286,6 +302,18 @@ pub fn build_sheet(export: &dyn Export) -> Result<SheetParts, ExportError> {
         grid.push(padded);
     }
     Ok(SheetParts { grid, links, rich, comments })
+}
+
+/// The value Laravel leaves out of a sheet written without strict null comparison: `null`, `0` (and `-0.0`),
+/// `false`, and the empty string. It becomes an empty cell. Other values, including `"0"`, are kept.
+fn loosely_null_as_empty(value: Value) -> Value {
+    match &value {
+        Value::Null => value,
+        Value::Int(0) | Value::Bool(false) => Value::Null,
+        Value::Float(f) if *f == 0.0 => Value::Null,
+        Value::Str(s) if s.is_empty() => Value::Null,
+        _ => value,
+    }
 }
 
 /// Exports one sheet and returns the file bytes.
@@ -349,6 +377,36 @@ pub fn export_workbook_with_events(
             let sheets_out: Vec<(String, Vec<Vec<Value>>)> = names.into_iter().zip(grids).collect();
             on_event(ExportEvent::BeforeWriting);
             crate::ods_export::write_ods(&sheets_out).map_err(|e| ExportError::Ods(format!("{e:?}")))
+        }
+        Format::Xls => {
+            // Values and column widths, as PhpSpreadsheet's Xls writer writes them for these settings.
+            let mut xls_sheets = Vec::new();
+            for (i, sheet) in sheets.iter().enumerate() {
+                on_event(ExportEvent::BeforeSheet(i));
+                sheet_settings(*sheet)?;
+                let mut column_widths = Vec::new();
+                for (spec, width) in sheet.column_widths() {
+                    if !(width.is_finite() && width > 0.0) {
+                        return Err(ExportError::InvalidColumnWidth(width));
+                    }
+                    for col in expand(&spec)? {
+                        column_widths.push((col, width));
+                    }
+                }
+                xls_sheets.push(crate::xls_export::XlsSheet {
+                    title: sheet.title().unwrap_or_default(),
+                    grid: build_grid(*sheet)?,
+                    column_widths,
+                });
+                on_event(ExportEvent::AfterSheet(i));
+            }
+            // Titles are cleaned as for XLSX and ODS, so the names match in every format.
+            let titles: Vec<String> = xls_sheets.iter().map(|s| s.title.clone()).collect();
+            for (sheet, name) in xls_sheets.iter_mut().zip(crate::xlsx_io::sheet_names(&titles)) {
+                sheet.title = name;
+            }
+            on_event(ExportEvent::BeforeWriting);
+            crate::xls_export::write_xls(&xls_sheets).map_err(ExportError::Xls)
         }
         Format::Html => {
             // Every sheet is written, as PhpSpreadsheet's Html writer does with writeAllSheets for
@@ -477,7 +535,7 @@ fn write_grid_csv(grid: &[Vec<Value>], opts: crate::csv_io::CsvOptions) -> Resul
             .quote_style(csv::QuoteStyle::Always)
             .from_writer(&mut buf);
         for row in grid {
-            let record: Vec<String> = row.iter().map(Value::to_text).collect();
+            let record: Vec<String> = row.iter().map(crate::csv_io::cell_text).collect();
             wtr.write_record(&record)?;
         }
         wtr.flush()?;
@@ -488,6 +546,50 @@ fn write_grid_csv(grid: &[Vec<Value>], opts: crate::csv_io::CsvOptions) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loosely_null_values_are_left_out_unless_strict() {
+        // Recorded from Laravel-Excel 4.x (PHP 8.3), CSV export: 0, false, "", 0.0 and null leave the
+        // cell empty; "0" and 1.5 are kept.
+        struct Row {
+            strict: bool,
+        }
+        impl Export for Row {
+            fn rows(&self) -> Vec<Vec<Value>> {
+                vec![vec![
+                    Value::Str("zero".into()),
+                    Value::Int(0),
+                    Value::Str("false".into()),
+                    Value::Bool(false),
+                    Value::Str("empty".into()),
+                    Value::Str(String::new()),
+                    Value::Str("zero-string".into()),
+                    Value::Str("0".into()),
+                    Value::Str("float".into()),
+                    Value::Float(0.0),
+                    Value::Str("null".into()),
+                    Value::Null,
+                    Value::Str("half".into()),
+                    Value::Float(1.5),
+                ]]
+            }
+            fn strict_null_comparison(&self) -> bool {
+                self.strict
+            }
+        }
+        let loose = export_bytes(&Row { strict: false }, Format::Csv).unwrap();
+        assert_eq!(
+            String::from_utf8(loose).unwrap(),
+            "\"zero\",\"\",\"false\",\"\",\"empty\",\"\",\"zero-string\",\"0\",\"float\",\"\",\"null\",\"\",\"half\",\"1.5\"\r\n"
+        );
+        let strict = export_bytes(&Row { strict: true }, Format::Csv).unwrap();
+        // Strict: the integer 0 and the boolean false are written as values.
+        // Strict: the integer 0, the boolean false and the float 0.0 are written; false is FALSE, as PhpSpreadsheet writes it.
+        assert_eq!(
+            String::from_utf8(strict).unwrap(),
+            "\"zero\",\"0\",\"false\",\"FALSE\",\"empty\",\"\",\"zero-string\",\"0\",\"float\",\"0\",\"null\",\"\",\"half\",\"1.5\"\r\n"
+        );
+    }
 
     #[test]
     fn charts_are_written_into_the_sheet_package() {

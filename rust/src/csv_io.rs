@@ -107,16 +107,26 @@ pub fn write_csv_with<W: Write>(
                     .enumerate()
                     .map(|(i, c)| {
                         let v = row.get(i).cloned().unwrap_or(Value::Null);
-                        c.to_excel(&v).to_text()
+                        cell_text(&c.to_excel(&v))
                     })
                     .collect(),
-                None => row.iter().map(Value::to_text).collect(),
+                None => row.iter().map(cell_text).collect(),
             };
             wtr.write_record(&record)?;
         }
     }
     wtr.flush()?;
     Ok(())
+}
+
+/// The text PhpSpreadsheet's CSV writer gives a cell: a boolean is `TRUE` or `FALSE` (its formatted value),
+/// everything else as `Value::to_text` (the PHP `(string)` cast).
+pub fn cell_text(value: &Value) -> String {
+    match value {
+        Value::Bool(true) => "TRUE".to_string(),
+        Value::Bool(false) => "FALSE".to_string(),
+        other => other.to_text(),
+    }
 }
 
 /// Reads CSV into a grid of string values (`Value::Str`). Empty fields stay `''`.

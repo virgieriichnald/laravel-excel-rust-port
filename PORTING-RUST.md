@@ -1113,3 +1113,41 @@ Deviasi:
 Tidak dikerjakan:
 - `AfterChunk` ekspor. Rust tidak punya `query()` (`FromQuery` adalah Eloquent), jadi tidak ada chunk query untuk dipancarkan.
 - `AfterBatch`, `ImportFailed` di queue, dan event `WithEvents` untuk queue driver. Menunggu keputusan model import dan queue (§33 butir 8 dan 11).
+
+## 44. Export XLS (`Excel::XLS`): BIFF8 dalam compound file
+
+Hasil: `Format::Xls` menulis workbook BIFF8 (`xls_export.rs`). Kontainer OLE2 dibuat oleh crate `cfb` (versi 3, 512 byte per sektor), stream `Workbook` ditulis dengan record BIFF8 sendiri. Layout mengikuti `Writer\Xls` PhpSpreadsheet: urutan record globals (BOF, WINDOW1, FONT, XF, STYLE, BOUNDSHEET, SST, EOF), BOF per sheet, DEFCOLWIDTH, COLINFO per kolom sampai kolom terakhir yang dipakai, DIMENSIONS, WINDOW2, sel, EOF. Font default Calibri 11, sehingga lebar default 9.140625 sama dengan PHP.
+
+Yang ditulis: nilai (string lewat SST, angka sebagai NUMBER, boolean sebagai BOOLERR), judul sheet (dibersihkan seperti XLSX dan ODS), lebar kolom. Sel yang kosong dan `null` tidak ditulis.
+
+Verifikasi: workbook dua sheet yang sama dibuat dua kali, dengan Laravel `WithMultipleSheets` dan dengan Rust. Keduanya dibaca PhpSpreadsheet (`IOFactory::load`), lalu dibandingkan tipe dan nilai setiap sel, judul, dan lebar kolom. Isinya mencakup string 9000 karakter (melewati satu record, memakai CONTINUE), string UTF-16 5000 karakter, boolean, bilangan negatif dan desimal, sel kosong, serta tab di dalam teks. Hasilnya sama, kecuali satu deviasi di bawah. Pembacaan Rust juga dilakukan dengan `calamine` (tes `values_read_back_through_calamine`).
+
+Yang ditemukan dan diperbaiki selama verifikasi:
+- PhpSpreadsheet membaca lebar kolom 9.140625 untuk kolom yang dipakai tanpa lebar khusus, karena penulisnya membuat COLINFO untuk setiap kolom dengan lebar default font. Rust sekarang melakukan hal yang sama.
+- Aturan null longgar Laravel (lihat §45) ikut berlaku. Sebelum itu, Rust menulis `0`, `false`, dan `""` sebagai sel, sedangkan Laravel tidak menulisnya.
+
+Deviasi:
+- **Formula ditulis sebagai teks.** PhpSpreadsheet menulis formula dengan ptg BIFF8, dan itu belum diport. Sel `=B2*2` terbaca sebagai string `=B2*2` di Rust dan sebagai formula di PHP. Ini satu-satunya selisih pada uji ini.
+- **Gaya, format angka, border, warna, freeze pane, page setup, link, komentar, gambar, dan chart tidak ditulis.** Hanya nilai dan lebar kolom.
+- **Impor XLS belum ada.** `Format::Xls` di impor memberi `FormatNotSupported("xls")`, sama seperti PDF.
+- **Batas BIFF8** (65536 baris, 256 kolom, 32767 karakter per sel, angka NAN/INF) menghasilkan error. Perilaku PHP pada kasus ini belum diuji.
+- Excel sendiri tidak dipakai untuk membuka file (tidak tersedia di lingkungan ini). Pembacaan dilakukan dengan PhpSpreadsheet dan calamine saja.
+- `WithStrictNullComparison` pada format XLS mengikuti §45 dan belum diuji pada XLS secara terpisah.
+
+## 45. Null longgar Laravel dan boolean di CSV
+
+Ditemukan saat memverifikasi §44. Laravel menulis baris lewat `Sheet::append`, yang memanggil `fromArray` dengan `$strictNullComparison` (`src/Sheet.php` dan `Writer\Xls`/`Worksheet::fromArray` PhpSpreadsheet). Tanpa `WithStrictNullComparison`, PhpSpreadsheet melewati setiap nilai yang `$value != null`. Akibatnya `0`, `0.0`, `false`, dan `""` tidak pernah menjadi sel di format mana pun. Semua export tanpa `WithColumns` terpengaruh: CSV, XLSX, ODS, HTML, XLS.
+
+Yang dikerjakan:
+- `Export::strict_null_comparison()` (default `false`, sama dengan konsern `WithStrictNullComparison` di Laravel).
+- Tanpa `WithColumns` dan tanpa strict, `build_sheet` mengubah `0`, `0.0`, `false`, dan `""` menjadi `Null`. Heading juga melewati aturan ini, karena Laravel menulisnya lewat `append` juga. Dengan `WithColumns`, semua nilai ditulis (`writeValue` memanggil `setValue`).
+
+Verifikasi dengan CSV, karena hasilnya bisa dilihat langsung. Satu baris dengan 14 kolom (`0`, `false`, `""`, `"0"`, `0.0`, `null`, `1.5`, dan seterusnya):
+- Laravel, tanpa strict: `"zero","","false","","empty","","zero-string","0","float","","null","","half","1.5"`. Byte-nya sama dengan Rust.
+- Laravel, dengan `WithStrictNullComparison`: `"zero","0","false","FALSE","empty","","zero-string","0","float","0","null","","half","1.5"`. Rust menghasilkan teks yang sama.
+
+Temuan kedua, juga dari perbandingan itu: boolean di CSV. PhpSpreadsheet menulis `TRUE`/`FALSE` (nilai terformat sel), sedangkan Rust menulis `1` dan kosong lewat `Value::to_text`. `to_text` tetap dipakai untuk kolom bertipe Text, karena di sana Laravel melakukan cast `(string)`. Penulis CSV sekarang memakai `csv_io::cell_text`, yang menulis `TRUE`/`FALSE`.
+
+Tes: `loosely_null_values_are_left_out_unless_strict` (mode longgar dan strict, dengan teks yang diverifikasi di atas).
+
+Catatan: aturan ini berlaku untuk export tanpa `WithColumns`. Jalur `WithColumns` belum diverifikasi dengan PHP secara terpisah pada baris yang berisi nilai kosong.

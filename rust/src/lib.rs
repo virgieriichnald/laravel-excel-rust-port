@@ -26,6 +26,7 @@ pub mod style;
 pub mod translit;
 pub mod validation;
 pub mod value;
+pub mod xls_export;
 pub mod xlsx_io;
 pub mod ods_import;
 

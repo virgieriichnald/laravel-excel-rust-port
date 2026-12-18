@@ -1,0 +1,436 @@
+//! XLS export (`Excel::XLS`): a BIFF8 workbook stream in an OLE2 compound file, laid out as PhpSpreadsheet's
+//! `Writer\Xls` does (record order, COLINFO widths in 1/256 character, SST continued every 8224 bytes).
+//! Values only: cell styles, formulas, links, comments and drawings are not written (PORTING-RUST.md §44).
+
+use crate::value::Value;
+use std::collections::HashMap;
+use std::io::{Cursor, Write};
+
+/// Excel's limits for BIFF8: 65536 rows, 256 columns, 32767 characters per cell.
+const MAX_ROWS: usize = 65_536;
+const MAX_COLS: usize = 256;
+const MAX_CHARS: usize = 32_767;
+/// The largest record data BIFF8 allows before CONTINUE records are needed.
+const MAX_RECORD: usize = 8_224;
+
+// Record types (BIFF8).
+const BOF: u16 = 0x0809;
+const EOF: u16 = 0x000A;
+const WINDOW1: u16 = 0x003D;
+const FONT: u16 = 0x0031;
+const XF: u16 = 0x00E0;
+const STYLE: u16 = 0x0293;
+const BOUNDSHEET: u16 = 0x0085;
+const SST: u16 = 0x00FC;
+const CONTINUE: u16 = 0x003C;
+const COLINFO: u16 = 0x007D;
+const DEFCOLWIDTH: u16 = 0x0055;
+const DIMENSIONS: u16 = 0x0200;
+const WINDOW2: u16 = 0x023E;
+const NUMBER: u16 = 0x0203;
+const BOOLERR: u16 = 0x0205;
+const LABELSST: u16 = 0x00FD;
+
+/// The width PhpSpreadsheet gives a column of the Calibri 11 default font.
+const DEFAULT_COL_WIDTH: f64 = 9.140_625;
+
+/// The XF index of the default cell format (PhpSpreadsheet's first non-style XF). Style XFs are 0 to 14.
+const CELL_XF: u16 = 15;
+
+/// A sheet to write: its title (already cleaned by the caller), its values (`grid[0]` is row 1) and its
+/// column widths in characters, by 1-based column.
+pub struct XlsSheet {
+    pub title: String,
+    pub grid: Vec<Vec<Value>>,
+    pub column_widths: Vec<(usize, f64)>,
+}
+
+/// Writes the workbook as an XLS file. Errors name what Excel cannot store.
+pub fn write_xls(sheets: &[XlsSheet]) -> Result<Vec<u8>, String> {
+    let stream = workbook_stream(sheets)?;
+    let mut cf = cfb::CompoundFile::create_with_version(cfb::Version::V3, Cursor::new(Vec::new()))
+        .map_err(|e| format!("compound file: {e}"))?;
+    {
+        let mut workbook = cf.create_stream("/Workbook").map_err(|e| format!("compound file: {e}"))?;
+        workbook.write_all(&stream).map_err(|e| format!("compound file: {e}"))?;
+    }
+    cf.flush().map_err(|e| format!("compound file: {e}"))?;
+    Ok(cf.into_inner().into_inner())
+}
+
+/// The `Workbook` stream: globals (with the shared string table), then one substream per sheet.
+fn workbook_stream(sheets: &[XlsSheet]) -> Result<Vec<u8>, String> {
+    let mut sst = Sst::default();
+    let mut bodies = Vec::with_capacity(sheets.len());
+    for sheet in sheets {
+        bodies.push(sheet_body(sheet, &mut sst)?);
+    }
+
+    let mut head = Vec::new();
+    record(&mut head, BOF, &bof(0x0005));
+    record(&mut head, WINDOW1, &window1());
+    for _ in 0..5 {
+        // Excel skips font 4 when reading, so the default font is repeated there.
+        record(&mut head, FONT, &font());
+    }
+    for _ in 0..15 {
+        record(&mut head, XF, &xf(0xFFF5));
+    }
+    record(&mut head, XF, &xf(0x0001));
+    record(&mut head, STYLE, &[0x00, 0x80, 0x00, 0xFF]);
+
+    // BOUNDSHEET records hold the absolute stream position of each sheet. Their size does not depend on the
+    // position, so they are sized first and then written with the real positions.
+    let names: Vec<&str> = sheets.iter().map(|s| s.title.as_str()).collect();
+    // Each record is its 4-byte header plus the data from `boundsheet`.
+    let boundsheet_len: usize = names.iter().map(|n| 4 + boundsheet(0, n).len()).sum();
+    let sst_bytes = sst_records(&sst);
+    let tail_len = 4; // EOF: its header only, no data
+    let globals_len = head.len() + boundsheet_len + sst_bytes.len() + tail_len;
+
+    let mut position = globals_len;
+    for (name, body) in names.iter().zip(&bodies) {
+        record(&mut head, BOUNDSHEET, &boundsheet(position as u32, name));
+        position += body.len();
+    }
+    head.extend_from_slice(&sst_bytes);
+    record(&mut head, EOF, &[]);
+    debug_assert_eq!(head.len(), globals_len);
+
+    let mut out = head;
+    for body in bodies {
+        out.extend_from_slice(&body);
+    }
+    Ok(out)
+}
+
+/// One sheet's substream: BOF, column widths, dimensions, window, the cells, EOF.
+fn sheet_body(sheet: &XlsSheet, sst: &mut Sst) -> Result<Vec<u8>, String> {
+    if sheet.grid.len() > MAX_ROWS {
+        return Err(format!("sheet \"{}\" has more than {} rows", sheet.title, MAX_ROWS));
+    }
+    let max_cols = sheet.grid.iter().map(Vec::len).max().unwrap_or(0);
+    if max_cols > MAX_COLS {
+        return Err(format!("sheet \"{}\" has more than {} columns", sheet.title, MAX_COLS));
+    }
+
+    let mut out = Vec::new();
+    record(&mut out, BOF, &bof(0x0010));
+    // Always written, as PhpSpreadsheet does: the default width of 8 characters.
+    record(&mut out, DEFCOLWIDTH, &8u16.to_le_bytes());
+
+    // PhpSpreadsheet writes a COLINFO for every column up to the last one in use, at the default width
+    // (9.140625 for the Calibri 11 default font) unless the column has its own width. Widths are in
+    // characters times 256, truncated to 16 bits.
+    let widths: HashMap<usize, f64> = sheet.column_widths.iter().copied().filter(|&(c, _)| (1..=MAX_COLS).contains(&c)).collect();
+    let last_col = max_cols.max(widths.keys().copied().max().unwrap_or(0));
+    for col in 0..last_col {
+        let width = widths.get(&(col + 1)).copied().unwrap_or(DEFAULT_COL_WIDTH);
+        let coldx = (width * 256.0) as u16;
+        let mut data = Vec::with_capacity(12);
+        data.extend_from_slice(&(col as u16).to_le_bytes());
+        data.extend_from_slice(&(col as u16).to_le_bytes());
+        data.extend_from_slice(&coldx.to_le_bytes());
+        data.extend_from_slice(&CELL_XF.to_le_bytes());
+        data.extend_from_slice(&[0; 4]); // flags and reserved
+        record(&mut out, COLINFO, &data);
+    }
+
+    let mut dims = Vec::with_capacity(14);
+    dims.extend_from_slice(&0u32.to_le_bytes());
+    dims.extend_from_slice(&(sheet.grid.len() as u32).to_le_bytes());
+    dims.extend_from_slice(&0u16.to_le_bytes());
+    dims.extend_from_slice(&(max_cols as u16).to_le_bytes());
+    dims.extend_from_slice(&0u16.to_le_bytes());
+    record(&mut out, DIMENSIONS, &dims);
+    record(&mut out, WINDOW2, &window2());
+
+    for (r, row) in sheet.grid.iter().enumerate() {
+        for (c, value) in row.iter().enumerate() {
+            let (row16, col16) = (r as u16, c as u16);
+            match value {
+                Value::Null => {}
+                Value::Bool(b) => {
+                    let mut data = Vec::with_capacity(8);
+                    data.extend_from_slice(&row16.to_le_bytes());
+                    data.extend_from_slice(&col16.to_le_bytes());
+                    data.extend_from_slice(&CELL_XF.to_le_bytes());
+                    data.extend_from_slice(&[u8::from(*b), 0]);
+                    record(&mut out, BOOLERR, &data);
+                }
+                Value::Int(i) => number(&mut out, row16, col16, *i as f64)?,
+                Value::Float(f) => number(&mut out, row16, col16, *f)?,
+                Value::Str(s) => {
+                    if utf16_len(s) > MAX_CHARS {
+                        return Err(format!("a cell has more than {} characters", MAX_CHARS));
+                    }
+                    let index = sst.index_of(s);
+                    let mut data = Vec::with_capacity(10);
+                    data.extend_from_slice(&row16.to_le_bytes());
+                    data.extend_from_slice(&col16.to_le_bytes());
+                    data.extend_from_slice(&CELL_XF.to_le_bytes());
+                    data.extend_from_slice(&index.to_le_bytes());
+                    record(&mut out, LABELSST, &data);
+                }
+            }
+        }
+    }
+    record(&mut out, EOF, &[]);
+    Ok(out)
+}
+
+fn number(out: &mut Vec<u8>, row: u16, col: u16, value: f64) -> Result<(), String> {
+    if !value.is_finite() {
+        return Err("a cell holds a number that Excel cannot store (NAN or INF)".to_string());
+    }
+    let mut data = Vec::with_capacity(14);
+    data.extend_from_slice(&row.to_le_bytes());
+    data.extend_from_slice(&col.to_le_bytes());
+    data.extend_from_slice(&CELL_XF.to_le_bytes());
+    data.extend_from_slice(&value.to_le_bytes());
+    record(out, NUMBER, &data);
+    Ok(())
+}
+
+/// The record header (type, length) and its data. Only used for records under `MAX_RECORD`.
+fn record(out: &mut Vec<u8>, typ: u16, data: &[u8]) {
+    out.extend_from_slice(&typ.to_le_bytes());
+    out.extend_from_slice(&(data.len() as u16).to_le_bytes());
+    out.extend_from_slice(data);
+}
+
+fn bof(kind: u16) -> Vec<u8> {
+    let mut data = Vec::with_capacity(16);
+    data.extend_from_slice(&0x0600u16.to_le_bytes()); // BIFF8
+    data.extend_from_slice(&kind.to_le_bytes());
+    data.extend_from_slice(&0x0DBBu16.to_le_bytes()); // build
+    data.extend_from_slice(&0x07CCu16.to_le_bytes()); // year 1996
+    data.extend_from_slice(&0x0000_00C1u32.to_le_bytes());
+    data.extend_from_slice(&0x0000_0006u32.to_le_bytes());
+    data
+}
+
+fn window1() -> Vec<u8> {
+    let mut data = Vec::with_capacity(18);
+    for v in [0u16, 0, 0x3840, 0x1C40, 0x0038, 0, 0, 1, 0x0258] {
+        data.extend_from_slice(&v.to_le_bytes());
+    }
+    data
+}
+
+fn window2() -> Vec<u8> {
+    let mut data = Vec::with_capacity(18);
+    data.extend_from_slice(&0x06B6u16.to_le_bytes()); // grbit: gridlines, row/column headers, zeros
+    data.extend_from_slice(&0u16.to_le_bytes()); // top row
+    data.extend_from_slice(&0u16.to_le_bytes()); // left column
+    data.extend_from_slice(&0x0000_0040u32.to_le_bytes()); // header colour
+    data.extend_from_slice(&[0; 6]); // zoom scales and reserved
+    data
+}
+
+/// Calibri 11pt, PhpSpreadsheet's default font (`FONT` record).
+fn font() -> Vec<u8> {
+    let mut data = Vec::new();
+    data.extend_from_slice(&220u16.to_le_bytes()); // height in 1/20 point
+    data.extend_from_slice(&0u16.to_le_bytes()); // option flags
+    data.extend_from_slice(&0x7FFFu16.to_le_bytes()); // colour: automatic
+    data.extend_from_slice(&400u16.to_le_bytes()); // weight: normal
+    data.extend_from_slice(&0u16.to_le_bytes()); // escapement
+    data.extend_from_slice(&[0, 2, 0, 0]); // underline, family (swiss), charset, reserved
+    data.extend_from_slice(&short_string("Calibri"));
+    data
+}
+
+/// An XF record of 20 bytes: font 0, format 0, the protection/parent word, and no borders or pattern.
+fn xf(protection_and_parent: u16) -> Vec<u8> {
+    let mut data = Vec::with_capacity(20);
+    data.extend_from_slice(&0u16.to_le_bytes()); // font
+    data.extend_from_slice(&0u16.to_le_bytes()); // format (General)
+    data.extend_from_slice(&protection_and_parent.to_le_bytes());
+    data.extend_from_slice(&[0, 0, 0, 0]); // alignment, rotation, indent, used attributes
+    data.extend_from_slice(&[0; 8]); // borders
+    data.extend_from_slice(&[0; 2]); // pattern
+    data
+}
+
+fn boundsheet(position: u32, name: &str) -> Vec<u8> {
+    let mut data = Vec::new();
+    data.extend_from_slice(&position.to_le_bytes());
+    data.extend_from_slice(&[0, 0]); // visible, worksheet
+    data.extend_from_slice(&short_string(name));
+    data
+}
+
+/// A ShortXLUnicodeString: one-byte length, option flags (bit 0 = 16-bit characters), characters.
+fn short_string(text: &str) -> Vec<u8> {
+    let (flags, chars) = encode(text);
+    let mut out = Vec::with_capacity(2 + chars.len());
+    out.push(text.chars().count().min(255) as u8);
+    out.push(flags);
+    out.extend_from_slice(&chars);
+    out
+}
+
+/// The option flags and the characters of a string: Latin-1 bytes when every character fits, else UTF-16LE.
+fn encode(text: &str) -> (u8, Vec<u8>) {
+    if text.chars().all(|c| (c as u32) < 256) {
+        (0, text.chars().map(|c| c as u8).collect())
+    } else {
+        (1, text.encode_utf16().flat_map(|u| u.to_le_bytes()).collect())
+    }
+}
+
+fn utf16_len(text: &str) -> usize {
+    text.encode_utf16().count()
+}
+
+/// The shared string table: each distinct string once, and the number of cells that refer to strings.
+#[derive(Default)]
+struct Sst {
+    order: Vec<String>,
+    index: HashMap<String, u32>,
+    references: u32,
+}
+
+impl Sst {
+    fn index_of(&mut self, text: &str) -> u32 {
+        self.references += 1;
+        if let Some(&i) = self.index.get(text) {
+            return i;
+        }
+        let i = self.order.len() as u32;
+        self.order.push(text.to_string());
+        self.index.insert(text.to_string(), i);
+        i
+    }
+}
+
+/// The SST record and its CONTINUE records. A string that does not fit is split across records, and each
+/// continuation that starts inside a string repeats that string's option flags, as BIFF8 requires.
+fn sst_records(sst: &Sst) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut typ = SST;
+    let mut rec = Vec::new();
+    rec.extend_from_slice(&sst.references.to_le_bytes());
+    rec.extend_from_slice(&(sst.order.len() as u32).to_le_bytes());
+
+    let flush = |out: &mut Vec<u8>, typ: u16, rec: &mut Vec<u8>| {
+        record(out, typ, rec);
+        rec.clear();
+    };
+
+    for text in &sst.order {
+        let (flags, chars) = encode(text);
+        let width = if flags == 1 { 2 } else { 1 };
+        let mut header = Vec::with_capacity(3);
+        header.extend_from_slice(&(utf16_len(text) as u16).to_le_bytes());
+        header.push(flags);
+
+        // The header stays whole: it starts a new record when it would not fit in the current one.
+        if MAX_RECORD - rec.len() < header.len() + width {
+            flush(&mut out, typ, &mut rec);
+            typ = CONTINUE;
+        }
+        rec.extend_from_slice(&header);
+
+        let mut rest: &[u8] = &chars;
+        while !rest.is_empty() {
+            let room = MAX_RECORD - rec.len();
+            // Whole characters only: a split inside a 16-bit character is not allowed.
+            let take = room.min(rest.len()) / width * width;
+            if take == 0 {
+                flush(&mut out, typ, &mut rec);
+                typ = CONTINUE;
+                rec.push(flags);
+                continue;
+            }
+            rec.extend_from_slice(&rest[..take]);
+            rest = &rest[take..];
+            if !rest.is_empty() {
+                flush(&mut out, typ, &mut rec);
+                typ = CONTINUE;
+                rec.push(flags);
+            }
+        }
+    }
+    flush(&mut out, typ, &mut rec);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sheet(title: &str, grid: Vec<Vec<Value>>) -> XlsSheet {
+        XlsSheet { title: title.into(), grid, column_widths: Vec::new() }
+    }
+
+    #[test]
+    fn workbook_is_a_compound_file_with_a_workbook_stream() {
+        let bytes = write_xls(&[sheet("Data", vec![vec![Value::Str("a".into()), Value::Int(1)]])]).unwrap();
+        assert_eq!(&bytes[..8], &[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]);
+        let mut cf = cfb::CompoundFile::open(Cursor::new(bytes)).unwrap();
+        let mut stream = Vec::new();
+        std::io::Read::read_to_end(&mut cf.open_stream("/Workbook").unwrap(), &mut stream).unwrap();
+        // BOF first, globals BOF type 0x0005.
+        assert_eq!(&stream[..4], &[0x09, 0x08, 0x10, 0x00]);
+        assert_eq!(&stream[4..6], &0x0600u16.to_le_bytes());
+        assert_eq!(&stream[6..8], &0x0005u16.to_le_bytes());
+    }
+
+    #[test]
+    fn long_shared_strings_are_continued_with_flags() {
+        // A string longer than one record, and one that starts near a record boundary.
+        let long: String = "x".repeat(9_000);
+        // Outside Latin-1, so stored as 16-bit characters (10000 bytes).
+        let wide: String = "€".repeat(5_000);
+        let mut sst = Sst::default();
+        sst.index_of("short");
+        sst.index_of(&long);
+        sst.index_of(&wide);
+        let bytes = sst_records(&sst);
+        // Walk the records: each record is at most MAX_RECORD bytes, and CONTINUE records follow the SST.
+        let mut pos = 0;
+        let mut kinds = Vec::new();
+        while pos < bytes.len() {
+            let typ = u16::from_le_bytes([bytes[pos], bytes[pos + 1]]);
+            let len = u16::from_le_bytes([bytes[pos + 2], bytes[pos + 3]]) as usize;
+            assert!(len <= MAX_RECORD);
+            kinds.push(typ);
+            pos += 4 + len;
+        }
+        assert_eq!(pos, bytes.len());
+        assert_eq!(kinds[0], SST);
+        assert!(kinds[1..].iter().all(|&t| t == CONTINUE));
+        assert!(kinds.len() >= 3);
+    }
+
+    #[test]
+    fn values_read_back_through_calamine() {
+        use calamine::{Data, Reader, Xls};
+        let sheets = vec![
+            sheet("Sales", vec![vec![Value::Str("Month".into()), Value::Int(10), Value::Bool(true)], vec![Value::Float(2.5), Value::Str("€ tab\there".into())]]),
+            sheet("Second", vec![vec![Value::Str("a".into())]]),
+        ];
+        let bytes = write_xls(&sheets).unwrap();
+        let mut book: Xls<_> = Xls::new(Cursor::new(bytes)).unwrap();
+        assert_eq!(book.sheet_names(), vec!["Sales".to_string(), "Second".to_string()]);
+        let range = book.worksheet_range("Sales").unwrap();
+        assert_eq!(range.get_value((0, 0)), Some(&Data::String("Month".into())));
+        assert_eq!(range.get_value((0, 1)), Some(&Data::Float(10.0)));
+        assert_eq!(range.get_value((0, 2)), Some(&Data::Bool(true)));
+        assert_eq!(range.get_value((1, 0)), Some(&Data::Float(2.5)));
+        assert_eq!(range.get_value((1, 1)), Some(&Data::String("€ tab\there".into())));
+        assert_eq!(book.worksheet_range("Second").unwrap().get_value((0, 0)), Some(&Data::String("a".into())));
+    }
+
+    #[test]
+    fn limits_are_errors() {
+        let too_many_rows = sheet("A", vec![Vec::new(); MAX_ROWS + 1]);
+        assert!(write_xls(&[too_many_rows]).is_err());
+        let too_wide = sheet("A", vec![vec![Value::Null; MAX_COLS + 1]]);
+        assert!(write_xls(&[too_wide]).is_err());
+        let nan = sheet("A", vec![vec![Value::Float(f64::NAN)]]);
+        assert!(write_xls(&[nan]).is_err());
+    }
+}
