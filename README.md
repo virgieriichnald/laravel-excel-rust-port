@@ -13,7 +13,7 @@ Port Rust dari [maatwebsite/excel](https://github.com/Maatwebsite/Laravel-Excel)
 
 ```bash
 cd rust
-cargo test          # 124 tes unit
+cargo test          # 127 tes unit
 cargo clippy --all-targets
 ```
 
@@ -28,6 +28,7 @@ Verifikasi terhadap PHP butuh PHP 8.3 dan dependency Composer. `verification/php
 - Rich text: ekspor HTML ke rich text (30 kasus, readback sama dengan PHP), impor rich text dengan entitas HTML 4.01 (253 nama), warna tema dan indexed.
 - Komentar kolom (`comment()`): 8 sel dibaca identik dengan PHP.
 - Proteksi sheet (dengan dan tanpa password), page break, dan print area (satu rentang).
+- Ekspor ODS (`Excel::ODS`): nilai, tipe sel, formula (dikonversi ke sintaks ODS seperti `Writer\Ods\Formula`), dan judul sheet. Dua sheet dibaca ulang identik dengan PHP.
 - Ekspor HTML (`Excel::HTML`): nilai sel dan struktur tabel per sheet, diverifikasi dengan reader HTML PhpSpreadsheet. CSS gaya tidak ditulis.
 - Impor HTML: nilai sel dan kursor baris/kolom mengikuti `Reader\Html` PhpSpreadsheet, 12 file uji identik. Gaya, gambar, dan komentar tidak dibaca.
 - Freeze pane, lebar kolom, dan style per rentang.
@@ -37,7 +38,7 @@ Verifikasi terhadap PHP butuh PHP 8.3 dan dependency Composer. `verification/php
 ### Belum dikerjakan
 - **Drawing dan chart.**
 - **Model import:** perlu keputusan, trait persist sendiri atau integrasi `sqlx`.
-- **Export ODS, XLS (BIFF), dan PDF.** PDF butuh dompdf, yang belum ada di `vendor/` PHP. Keputusan menambahkannya belum diambil.
+- **Impor ODS, export dan impor XLS (BIFF), dan PDF.** PDF butuh dompdf, yang belum ada di `vendor/` PHP. Keputusan menambahkannya belum diambil.
 - **Event selain lifecycle, dan queue driver selain sync.**
 - Break `0` dan `1048576`, serta lebih dari 1023 break unik (lihat §31–32).
 - Password kosong pada proteksi sheet: PHP menulis `CE4B`, Rust menulis tanpa password. Belum diuji di Excel.
@@ -47,6 +48,7 @@ Verifikasi terhadap PHP butuh PHP 8.3 dan dependency Composer. `verification/php
 - Tanggal dengan tahun dua digit: PHP memakai heuristik `date_parse`, Rust mengembalikan teks.
 - URL di atas 2080 karakter ditolak (batas Excel). PHP menulisnya.
 - `internal:Sheet1!A1` ditulis sebagai link lokal (`location=`), PHP menulisnya sebagai target eksternal.
+- Formula XLSX menulis nilai cache `0` (`rust_xlsxwriter`), PHP tidak menulisnya.
 - Closure pada `url()`, `tooltip()`, dan `comment()` tidak didukung. Hanya nilai statis.
 - Penulisan hex warna pada `toHtml`: huruf besar-kecil berbeda dari PHP.
 - Komentar dengan author lebih dari 52 karakter UTF-16 diabaikan oleh `rust_xlsxwriter`.

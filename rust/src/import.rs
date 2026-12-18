@@ -29,6 +29,8 @@ pub enum ImportError {
     Validation { row: usize, message: String },
     /// A sheet key from `import_workbook` matched no sheet in the file.
     SheetNotFound(String),
+    /// Reading this file format is not ported yet.
+    FormatNotSupported(&'static str),
     /// `WithValidation` names a rule this port does not implement (Laravel rejects unknown rules).
     UnsupportedRule(String),
     Csv(csv::Error),
@@ -148,6 +150,7 @@ pub fn import_bytes(
     match format {
         Format::Csv => import_grid(&csv_io::read_csv_with(bytes, import.csv_options())?, import),
         // The whole document is one sheet (PhpSpreadsheet's HTML reader loads every table into sheet 0).
+        Format::Ods => Err(ImportError::FormatNotSupported("ods")),
         Format::Html => import_grid(&crate::html_import::read_html_grid(&String::from_utf8_lossy(bytes)), import),
         // The first sheet, with its hyperlinks (for `Hyperlink` columns reading the URL or tooltip).
         Format::Xlsx => {
@@ -260,6 +263,7 @@ pub fn import_workbook_with_events(
             (vec![(String::new(), csv_io::read_csv_with(bytes, opts)?)], vec![Vec::new()])
         }
         Format::Html => (vec![(String::new(), crate::html_import::read_html_grid(&String::from_utf8_lossy(bytes)))], vec![Vec::new()]),
+        Format::Ods => return Err(ImportError::FormatNotSupported("ods")),
         Format::Xlsx => xlsx_io::read_xlsx_sheets_with_links(bytes)?,
     };
 

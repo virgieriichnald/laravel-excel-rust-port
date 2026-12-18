@@ -15,6 +15,8 @@ pub enum Format {
     Xlsx,
     /// `Excel::HTML`: one table per sheet (see `html_export`).
     Html,
+    /// `Excel::ODS`: an OpenDocument spreadsheet (see `ods_export`).
+    Ods,
 }
 
 #[derive(Debug)]
@@ -31,6 +33,8 @@ pub enum ExportError {
     InvalidPrintArea(String),
     /// A `WithPageBreaks` row that Excel cannot hold (must be below 1048576).
     InvalidPageBreak(usize),
+    /// The ODS package could not be written (zip error).
+    Ods(String),
     /// A column width that Excel cannot show (must be finite and greater than 0).
     InvalidColumnWidth(f64),
     /// A `WithStyles` key that is not a cell, a range or a row number.
@@ -309,6 +313,22 @@ pub fn export_workbook_with_events(
             }
             on_event(ExportEvent::BeforeWriting);
             write_grid_csv(&first, sheets.first().map(|s| s.csv_options()).unwrap_or_default())
+        }
+        Format::Ods => {
+            // Values only, as for HTML; every sheet is written with its title.
+            let mut grids: Vec<Vec<Vec<Value>>> = Vec::new();
+            let mut titles: Vec<String> = Vec::new();
+            for (i, sheet) in sheets.iter().enumerate() {
+                on_event(ExportEvent::BeforeSheet(i));
+                sheet_settings(*sheet)?;
+                titles.push(sheet.title().unwrap_or_default());
+                grids.push(build_grid(*sheet)?);
+                on_event(ExportEvent::AfterSheet(i));
+            }
+            let names = crate::xlsx_io::sheet_names(&titles);
+            let sheets_out: Vec<(String, Vec<Vec<Value>>)> = names.into_iter().zip(grids).collect();
+            on_event(ExportEvent::BeforeWriting);
+            crate::ods_export::write_ods(&sheets_out).map_err(|e| ExportError::Ods(format!("{e:?}")))
         }
         Format::Html => {
             // Every sheet is written, as PhpSpreadsheet's Html writer does with writeAllSheets for

@@ -121,6 +121,30 @@ pub fn clean_sheet_title(title: &str) -> String {
     truncate_units(&stripped, 31).trim_matches('\'').to_string()
 }
 
+/// The worksheet names for `titles`, in order, as PhpSpreadsheet gives them: cleaned like
+/// `Sheet::open`, `Worksheet` when empty, and unique case-insensitively. On a clash the base is cut
+/// so that base + suffix still fits in 31 UTF-16 units, then the next suffix is tried.
+pub fn sheet_names(titles: &[String]) -> Vec<String> {
+    let mut used: Vec<String> = Vec::new();
+    let mut out = Vec::new();
+    for title in titles {
+        let mut base = clean_sheet_title(title);
+        if base.is_empty() {
+            base = "Worksheet".to_string();
+        }
+        let mut name = base.clone();
+        let mut k = 0;
+        while used.iter().any(|u| u.eq_ignore_ascii_case(&name)) {
+            k += 1;
+            let suffix = k.to_string();
+            name = format!("{}{}", truncate_units(&base, 31 - suffix.len()), suffix);
+        }
+        used.push(name.clone());
+        out.push(name);
+    }
+    out
+}
+
 /// Longest prefix of `s` whose UTF-16 length is at most `max_units`.
 fn truncate_units(s: &str, max_units: usize) -> String {
     let mut out = String::new();
@@ -147,26 +171,11 @@ fn valid_column(col: usize) -> bool {
 /// Empty or duplicate titles fall back to `Worksheet`, `Worksheet1`, ... as PhpSpreadsheet does.
 pub fn write_sheet_specs(specs: &[SheetSpec]) -> Result<Vec<u8>, XlsxIoError> {
     let mut workbook = Workbook::new();
-    let mut used: Vec<String> = Vec::new();
+    let names = sheet_names(&specs.iter().map(|s| s.title.clone()).collect::<Vec<_>>());
 
-    for spec in specs {
+    for (spec, name) in specs.iter().zip(names.iter()) {
         let sheet = workbook.add_worksheet();
-
-        let mut base = clean_sheet_title(&spec.title);
-        if base.is_empty() {
-            base = "Worksheet".to_string();
-        }
-        // Sheet names are unique case-insensitively. On a clash, cut the base so that
-        // base + suffix still fits in 31 UTF-16 units, then try the next suffix.
-        let mut name = base.clone();
-        let mut k = 0;
-        while used.iter().any(|u| u.eq_ignore_ascii_case(&name)) {
-            k += 1;
-            let suffix = k.to_string();
-            name = format!("{}{}", truncate_units(&base, 31 - suffix.len()), suffix);
-        }
-        used.push(name.clone());
-        sheet.set_name(&name)?;
+        sheet.set_name(name.as_str())?;
 
         // Column numbers outside Excel's grid (1..=16384) are ignored, so they cannot wrap
         // onto column A. A width that is not positive is ignored: a zero width would hide the column.
@@ -279,7 +288,17 @@ pub fn write_sheet_specs(specs: &[SheetSpec]) -> Result<Vec<u8>, XlsxIoError> {
                         }
                     },
                     Value::Str(s) => {
-                        if !s.is_empty() {
+                        // A string starting with `=` is a formula, as Laravel's value binder writes it.
+                        if let Some(formula) = crate::ods_export::formula_body(s) {
+                            match fmt {
+                                Some(f) => {
+                                    sheet.write_formula_with_format(r, col, formula, f)?;
+                                }
+                                None => {
+                                    sheet.write_formula(r, col, formula)?;
+                                }
+                            }
+                        } else if !s.is_empty() {
                             match fmt {
                                 Some(f) => {
                                     sheet.write_string_with_format(r, col, s, f)?;
@@ -578,6 +597,22 @@ mod tests {
         assert_eq!(sheets.len(), 2);
         assert_ne!(sheets[0].0, sheets[1].0);
         assert!(sheets[1].0.chars().count() <= 31);
+    }
+
+    #[test]
+    fn sheet_names_are_cleaned_and_unique_for_every_format() {
+        let names = sheet_names(&[
+            "a/b:c*d?[e]".to_string(),
+            "X".to_string(),
+            "x".to_string(),
+            String::new(),
+            "y".repeat(40),
+        ]);
+        assert_eq!(names[0], "abcde");
+        assert_eq!(names[1], "X");
+        assert_eq!(names[2], "x1");
+        assert_eq!(names[3], "Worksheet");
+        assert_eq!(names[4].chars().count(), 31);
     }
 
     #[test]

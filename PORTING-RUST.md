@@ -942,3 +942,34 @@ Deviasi:
 - Laravel mengimpor HTML lewat `Sheet::import` dengan reader yang sama, tetapi verifikasi ini membandingkan grid langsung, bukan pipeline impor Laravel lengkap.
 
 Hasil: tes Rust 124 lulus, clippy 0 warning.
+
+## 37. Export ODS (`Excel::ODS`)
+
+Hasil: `rust/src/ods_export.rs` menulis paket ODS. Format `Format::Ods` dipasang di `export.rs`. Impor ODS belum dibuat: `import` mengembalikan `ImportError::FormatNotSupported("ods")`.
+
+Cara penulisan mengikuti `Writer\Ods` PhpSpreadsheet:
+- Entri `mimetype` pertama dan tidak dikompresi. Entri lain (`META-INF/manifest.xml`, `content.xml`, `styles.xml`, `meta.xml`) dikompresi.
+- `content.xml` tanpa spasi antar elemen. Reader PhpSpreadsheet berpindah dari satu `table:table` ke berikutnya dengan `next()`, dan spasi membuat daftar sheet kosong.
+- `styles.xml` harus mendeklarasikan namespace `style`, `fo`, `table`, `text`, dan `number`. Reader memakai `lookupNamespaceUri` dari root dokumen. Tanpa itu, sheet tidak dibuat dan PhpSpreadsheet melempar "set a sheet active by the out of bounds index".
+- Tipe sel: teks `string`, angka `float` dengan `office:value`, boolean `boolean` dengan `office:boolean-value`, kosong `<table:table-cell/>`.
+- String yang diawali `=` dan panjangnya lebih dari satu byte menjadi formula. Aturan ini sama dengan `DefaultValueBinder` PHP. XLSX mengikuti aturan yang sama.
+- Formula ODS dikonversi seperti `Writer\Ods\Formula::convertFormula` (`ods_export::convert_formula`): referensi sel menjadi `[.A1]`, referensi dengan sheet menjadi `['Sheet'.A1]`, rentang `[.A1:.B2]`, koma menjadi `;`, `CEILING`/`FLOOR` mendapat prefiks `COM.MICROSOFT.`, dan teks dalam `"..."` tidak diubah. Regex PHP ditulis ulang dengan tangan karena crate `regex` tidak punya lookahead dan tidak ada dependensi regex di proyek. Quirk PHP ikut ditiru, misalnya `A0` menjadi `[.A]` dan `Sheet 2!C3` menjadi `Sheet ['2'.C3]`.
+- Judul sheet memakai `xlsx_io::sheet_names`, yaitu pembersihan `Sheet::open` (membuang `*:/\?[]`, memotong 31 unit UTF-16, kosong menjadi `Worksheet`) dan nama unik tanpa membedakan huruf besar-kecil (`X`, `x1`). XLSX ikut memakai fungsi ini.
+
+Verifikasi:
+- Dua sheet dengan data campuran (teks dengan `&`, `"`, `<`, baris baru, angka, boolean, sel kosong, `=1+2`) dibaca ulang dengan `Reader\Ods` PhpSpreadsheet. Hasilnya identik dengan file dari PHP (`ods_grid.php`).
+- XLSX: `=1+2` ditulis sebagai formula oleh Laravel (`<f>1+2</f>`) dan dibaca ulang sebagai formula dengan nilai hitung 3, sama dengan PHP. Sebelumnya Rust menulisnya sebagai teks.
+- Tes Rust 126 lulus, clippy 0 warning.
+
+Deviasi yang tersisa:
+- **Nama terdefinisi tidak dikonversi.** PhpSpreadsheet mengganti nama terdefinisi dengan `$$nama`. Laravel-Excel tidak membuat nama terdefinisi, jadi bagian ini tidak dipakai. Tanpa nama terdefinisi, `convertDefinedNames` di PHP tidak melakukan apa-apa, dan Rust juga tidak.
+- **Pemindai formula hanya mengenali huruf ASCII `a-z` untuk kolom.** Regex PHP dengan flag `u` mungkin mengenali huruf Unicode di sana. Diverifikasi untuk `Ä1` dan `é2`: keduanya tidak menjadi referensi di PHP maupun Rust.
+- Verifikasi formula ODS: 42 kasus dibandingkan dengan `convertFormula` PHP (tes `formulas_convert_like_phpspreadsheet_ods_formula_writer`). Sepuluh sel formula dari file Rust dibaca ulang dengan `Reader\Ods` dan sama persis dengan file PHP (tipe dan teks formula).
+- Formula XLSX menulis nilai cache `<v>0</v>` lewat `rust_xlsxwriter`. PHP tidak menulisnya. Aplikasi yang tidak menghitung ulang formula bisa menampilkan `0`.
+- `NaN` ditulis sebagai `NAN` di ODS. PHP juga menulis `NAN` (parity), tetapi itu bukan xsd:double yang valid.
+- Karakter kontrol (`\x01`, `\x0b`) ditulis mentah sehingga `content.xml` tidak well-formed. PHP juga menulis mentah, jadi ini paritas, tetapi file yang dihasilkan rusak.
+- `==` di XLSX tidak lagi menjadi formula kosong. Perilaku PHP untuk kasus ini belum diverifikasi.
+
+Yang belum:
+- Impor ODS.
+- Sinkronisasi ke repo GitHub. Commit dan push belum dilakukan.
