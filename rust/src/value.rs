@@ -9,6 +9,16 @@ pub enum Value {
     Str(String),
 }
 
+/// A number read from a file: a whole number is an `Int`, anything else a `Float`. This is how
+/// Laravel's import types numbers (`1` is `int`, `2.5` is `float`), for XLSX and ODS alike.
+pub fn number_value(n: f64) -> Value {
+    if n.fract() == 0.0 && n.abs() < 9_007_199_254_740_992.0 {
+        Value::Int(n as i64)
+    } else {
+        Value::Float(n)
+    }
+}
+
 impl Value {
     /// Matches `Row::isEmpty` in PHP: only `null` and `''` are empty.
     pub fn is_empty(&self) -> bool {

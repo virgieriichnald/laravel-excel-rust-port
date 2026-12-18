@@ -18,7 +18,7 @@ use quick_xml::escape::unescape;
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::Reader;
 
-use crate::value::Value;
+use crate::value::{number_value, Value};
 use crate::xlsx_io::Sheets;
 
 #[derive(Debug)]
@@ -212,7 +212,7 @@ fn cell_value(c: &RawCell) -> Value {
     let text = c.text.clone();
     match c.value_type.as_deref() {
         Some("float") | Some("percentage") | Some("currency") => match c.value.as_deref().and_then(|v| v.parse::<f64>().ok()) {
-            Some(n) => number(n),
+            Some(n) => number_value(n),
             None => text_value(text),
         },
         Some("boolean") => match c.boolean.as_deref() {
@@ -220,11 +220,11 @@ fn cell_value(c: &RawCell) -> Value {
             None => text_value(text),
         },
         Some("date") => match c.date.as_deref().and_then(date_serial) {
-            Some(n) => number(n),
+            Some(n) => number_value(n),
             None => text_value(text),
         },
         Some("time") => match c.time.as_deref().and_then(duration_fraction) {
-            Some(n) => number(n),
+            Some(n) => number_value(n),
             None => text_value(text),
         },
         _ => text_value(text),
@@ -236,15 +236,6 @@ fn text_value(text: String) -> Value {
         Value::Null
     } else {
         Value::Str(text)
-    }
-}
-
-/// Whole numbers are integers, as Laravel's import gives them (`1` is `int`, `2.5` is `float`).
-fn number(n: f64) -> Value {
-    if n.fract() == 0.0 && n.abs() < 9_007_199_254_740_992.0 {
-        Value::Int(n as i64)
-    } else {
-        Value::Float(n)
     }
 }
 

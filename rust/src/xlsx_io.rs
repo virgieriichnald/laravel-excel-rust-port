@@ -493,9 +493,10 @@ fn data_to_value(d: &Data) -> Value {
         Data::Empty => Value::Null,
         Data::Bool(b) => Value::Bool(*b),
         Data::Int(i) => Value::Int(*i),
-        Data::Float(f) => Value::Float(*f),
-        // Date-formatted cells come back as their serial number, as PHP expects.
-        Data::DateTime(dt) => Value::Float(dt.as_f64()),
+        // A whole number is an int, as Laravel's import gives it; date-formatted cells come back as
+        // their serial number, typed the same way.
+        Data::Float(f) => crate::value::number_value(*f),
+        Data::DateTime(dt) => crate::value::number_value(dt.as_f64()),
         Data::String(s) => Value::Str(s.clone()),
         other => Value::Str(other.to_string()),
     }
@@ -517,7 +518,7 @@ mod tests {
         assert_eq!(grid.len(), 3);
         assert_eq!(grid[0][0], Value::Str("Name".into()));
         assert_eq!(grid[1][0], Value::Str("Ann".into()));
-        assert_eq!(grid[1][1], Value::Float(3.0));
+        assert_eq!(grid[1][1], Value::Int(3));
         assert_eq!(grid[1][2], Value::Bool(true));
         assert_eq!(grid[2][1], Value::Float(2.5));
     }
@@ -640,7 +641,7 @@ mod tests {
         };
         // Must succeed: no error from an out-of-grid column, and no wrap onto column A.
         let bytes = write_sheet_specs(&[spec]).unwrap();
-        assert_eq!(read_xlsx(&bytes).unwrap()[0][0], Value::Float(1.0));
+        assert_eq!(read_xlsx(&bytes).unwrap()[0][0], Value::Int(1));
     }
 
     #[test]
@@ -668,7 +669,7 @@ mod tests {
         assert_eq!(back[0][0], Value::Str("Price".into()));
         assert_eq!(back[1][0], Value::Float(1234.5));
         // XLSX stores numbers as floats, so an integer comes back as Float (documented deviation).
-        assert_eq!(back[2][0], Value::Float(7.0));
+        assert_eq!(back[2][0], Value::Int(7));
     }
 
     #[test]
@@ -689,6 +690,6 @@ mod tests {
         let bytes = write_sheet_specs(&[spec]).unwrap();
         let grid = read_xlsx(&bytes).unwrap();
         assert_eq!(grid[1][0], Value::Float(1234.5));
-        assert_eq!(grid[2][0], Value::Float(7.0));
+        assert_eq!(grid[2][0], Value::Int(7));
     }
 }

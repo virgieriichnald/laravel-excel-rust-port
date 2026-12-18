@@ -818,6 +818,6 @@ mod tests {
         let grid = read_xlsx(&bytes).unwrap();
         // Heading lands on B3, data on B4 (1-based).
         assert_eq!(grid[2][1], Value::Str("H".into()));
-        assert_eq!(grid[3][1], Value::Float(7.0));
+        assert_eq!(grid[3][1], Value::Int(7));
     }
 }

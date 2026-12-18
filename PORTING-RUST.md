@@ -1016,7 +1016,18 @@ Verifikasi:
 - Tes Rust 132 lulus, clippy 0 warning.
 
 Deviasi dan yang belum:
-- Laravel memberi `int` untuk angka utuh dari ODS. Impor XLSX di Rust memakai `Float` untuk semua angka (`Data::Float`), jadi keduanya tidak konsisten. Perlu dicek di impor XLSX terhadap Laravel.
 - Sheet kosong (`<table:table/>`) dipertahankan sebagai sheet tanpa baris. Belum dibandingkan dengan Laravel.
 - Nilai tanggal hanya dikonversi dari `date-value`. Tanggal yang ditulis dengan format lain tidak diuji.
 - Formula dengan nama terdefinisi (`$$`) tidak diuji, karena ekspor Laravel-Excel tidak membuatnya.
+
+## 40. Impor XLSX: angka utuh sebagai `int`
+
+Masalah: impor XLSX memberi `Float` untuk semua angka, sedangkan Laravel memberi `int` untuk angka utuh (`1` menjadi `int`). Tanggal yang diformat juga dikembalikan sebagai nomor serial utuh (`45000`, `int`).
+
+Perbaikan: `value::number_value` (dipakai XLSX dan ODS) mengubah angka utuh menjadi `Int`, selain itu `Float`. Data tanggal XLSX memakai aturan yang sama. Tes yang mengharapkan `Float(7.0)` untuk hasil baca diubah menjadi `Int(7)`. Input tulis tetap `Float`.
+
+Verifikasi: file XLSX dengan 12 sel (bool, pecahan, angka utuh, tanggal berformat, persen, waktu, teks dengan spasi, baris baru, teks kosong, formula, teks angka `007`, teks) dibaca `Excel::import` Laravel dan impor Rust. 11 dari 12 sel cocok dengan tipe yang sama.
+
+Yang belum cocok: sel formula. Rust mengembalikan nilai hasil hitung dari cache (`2`), sedangkan Laravel mengembalikan teks formula (`=C1*2`). Impor ODS sudah memakai teks formula, jadi impor XLSX perlu mengikuti aturan yang sama. Itu belum dikerjakan.
+
+Hasil: tes Rust 132 lulus, clippy 0 warning.
