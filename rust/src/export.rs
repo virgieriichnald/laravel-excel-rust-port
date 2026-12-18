@@ -393,7 +393,7 @@ pub fn export_workbook_with_events(
             let mut xls_sheets = Vec::new();
             for (i, sheet) in sheets.iter().enumerate() {
                 on_event(ExportEvent::BeforeSheet(i));
-                sheet_settings(*sheet)?;
+                let (protection, page_breaks, print_area) = sheet_settings(*sheet)?;
                 let mut column_widths = Vec::new();
                 for (spec, width) in sheet.column_widths() {
                     if !(width.is_finite() && width > 0.0) {
@@ -432,6 +432,9 @@ pub fn export_workbook_with_events(
                     freeze,
                     cell_styles,
                     column_formats,
+                    protection,
+                    page_breaks,
+                    print_area,
                 });
                 on_event(ExportEvent::AfterSheet(i));
             }

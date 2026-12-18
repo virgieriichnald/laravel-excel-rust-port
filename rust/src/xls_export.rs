@@ -25,6 +25,12 @@ const XF: u16 = 0x00E0;
 const FORMAT: u16 = 0x041E;
 const PALETTE: u16 = 0x0092;
 const BLANK: u16 = 0x0201;
+const PROTECT: u16 = 0x0012;
+const PASSWORD: u16 = 0x0013;
+const HPAGEBREAK: u16 = 0x001B;
+const NAME: u16 = 0x0018;
+const EXTERNSHEET: u16 = 0x0017;
+const SUPBOOK: u16 = 0x01AE;
 const STYLE: u16 = 0x0293;
 const BOUNDSHEET: u16 = 0x0085;
 const SST: u16 = 0x00FC;
@@ -64,6 +70,12 @@ pub struct XlsSheet {
     pub cell_styles: BTreeMap<(usize, usize), CellStyle>,
     /// The number format of each 1-based column; a later entry for a column wins.
     pub column_formats: Vec<(usize, String)>,
+    /// `WithSheetProtection`: `Some(password)` protects; `Some(None)` protects without a password.
+    pub protection: Option<Option<String>>,
+    /// `WithPageBreaks`: rows (1-based) that get a page break.
+    pub page_breaks: Vec<usize>,
+    /// `WithPrintArea`: (first row, first column, last row, last column), 1-based.
+    pub print_area: Option<(usize, usize, usize, usize)>,
 }
 
 /// Writes the workbook as an XLS file. Errors name what Excel cannot store.
@@ -77,6 +89,48 @@ pub fn write_xls(sheets: &[XlsSheet]) -> Result<Vec<u8>, String> {
     }
     cf.flush().map_err(|e| format!("compound file: {e}"))?;
     Ok(cf.into_inner().into_inner())
+}
+
+/// The records of the print areas: an internal SUPBOOK and an EXTERNSHEET entry per sheet, then one built-in
+/// `Print_Area` name for each sheet that has a print area (`Writer\Xls\Workbook::writeAllDefinedNamesBiff8`).
+/// Nothing is written when no sheet has a print area.
+fn print_area_records(sheets: &[XlsSheet]) -> Vec<u8> {
+    let mut out = Vec::new();
+    if sheets.iter().all(|s| s.print_area.is_none()) {
+        return out;
+    }
+    let mut supbook = Vec::with_capacity(4);
+    supbook.extend_from_slice(&(sheets.len() as u16).to_le_bytes());
+    supbook.extend_from_slice(&0x0401u16.to_le_bytes()); // the internal workbook
+    record(&mut out, SUPBOOK, &supbook);
+    let mut externsheet = Vec::with_capacity(2 + 6 * sheets.len());
+    externsheet.extend_from_slice(&(sheets.len() as u16).to_le_bytes());
+    for i in 0..sheets.len() as u16 {
+        externsheet.extend_from_slice(&0u16.to_le_bytes()); // the internal SUPBOOK
+        externsheet.extend_from_slice(&i.to_le_bytes());
+        externsheet.extend_from_slice(&i.to_le_bytes());
+    }
+    record(&mut out, EXTERNSHEET, &externsheet);
+    for (i, sheet) in sheets.iter().enumerate() {
+        let Some((r1, c1, r2, c2)) = sheet.print_area else { continue };
+        // ptgArea3d: the sheet's external reference index, then the rows and columns, 0-based.
+        let mut formula = vec![0x3B];
+        for v in [i as u16, (r1 - 1) as u16, (r2 - 1) as u16, (c1 - 1) as u16, (c2 - 1) as u16] {
+            formula.extend_from_slice(&v.to_le_bytes());
+        }
+        let mut data = Vec::with_capacity(14 + 2 + formula.len());
+        data.extend_from_slice(&0x0020u16.to_le_bytes()); // built-in name
+        data.push(0); // no shortcut key
+        data.push(1); // one character in the name
+        data.extend_from_slice(&(formula.len() as u16).to_le_bytes());
+        data.extend_from_slice(&0u16.to_le_bytes()); // unused
+        data.extend_from_slice(&((i + 1) as u16).to_le_bytes()); // the sheet the name applies to, 1-based
+        data.extend_from_slice(&[0, 0, 0, 0]); // reserved
+        data.extend_from_slice(&[0x00, 0x06]); // the Print_Area built-in name (flags, then the character)
+        data.extend_from_slice(&formula);
+        record(&mut out, NAME, &data);
+    }
+    out
 }
 
 /// The `Workbook` stream: globals (with the shared string table), then one substream per sheet.
@@ -113,14 +167,17 @@ fn workbook_stream(sheets: &[XlsSheet]) -> Result<Vec<u8>, String> {
     // Each record is its 4-byte header plus the data from `boundsheet`.
     let boundsheet_len: usize = names.iter().map(|n| 4 + boundsheet(0, n).len()).sum();
     let sst_bytes = sst_records(&sst);
+    let defined_names = print_area_records(sheets);
     let tail_len = 4; // EOF: its header only, no data
-    let globals_len = head.len() + boundsheet_len + sst_bytes.len() + tail_len;
+    let globals_len = head.len() + boundsheet_len + defined_names.len() + sst_bytes.len() + tail_len;
 
     let mut position = globals_len;
     for (name, body) in names.iter().zip(&bodies) {
         record(&mut head, BOUNDSHEET, &boundsheet(position as u32, name));
         position += body.len();
     }
+    // SUPBOOK, EXTERNSHEET and the print areas come after the sheets, before the shared strings (PhpSpreadsheet's order).
+    head.extend_from_slice(&defined_names);
     head.extend_from_slice(&sst_bytes);
     record(&mut head, EOF, &[]);
     debug_assert_eq!(head.len(), globals_len);
@@ -133,6 +190,23 @@ fn workbook_stream(sheets: &[XlsSheet]) -> Result<Vec<u8>, String> {
 }
 
 /// One sheet's substream: BOF, column widths, dimensions, window, the cells, EOF.
+/// PhpSpreadsheet's default sheet password hash (`Shared\PasswordHasher::defaultHashPassword`): the 16-bit
+/// verifier of the ISO write-protection method, which the PASSWORD record holds.
+fn legacy_password_hash(password: &str) -> u16 {
+    let bytes = password.as_bytes();
+    let mut array = Vec::with_capacity(bytes.len() + 1);
+    array.push(bytes.len() as u8);
+    array.extend_from_slice(bytes);
+    let mut verifier: u32 = 0;
+    for &byte in array.iter().rev() {
+        let intermediate1 = u32::from(verifier & 0x4000 != 0);
+        let intermediate2 = (2 * verifier) & 0x7FFF;
+        verifier = (intermediate1 | intermediate2) ^ u32::from(byte);
+    }
+    verifier ^= 0xCE4B;
+    verifier as u16
+}
+
 fn sheet_body(sheet: &XlsSheet, sst: &mut Sst, styles: &mut Styles) -> Result<Vec<u8>, String> {
     if sheet.grid.len() > MAX_ROWS {
         return Err(format!("sheet \"{}\" has more than {} rows", sheet.title, MAX_ROWS));
@@ -144,6 +218,13 @@ fn sheet_body(sheet: &XlsSheet, sst: &mut Sst, styles: &mut Styles) -> Result<Ve
 
     let mut out = Vec::new();
     record(&mut out, BOF, &bof(0x0010));
+    if let Some(password) = &sheet.protection {
+        // PROTECT, then PASSWORD with the legacy hash, as PhpSpreadsheet writes them (`Writer\Xls\Worksheet`).
+        record(&mut out, PROTECT, &1u16.to_le_bytes());
+        if let Some(password) = password {
+            record(&mut out, PASSWORD, &legacy_password_hash(password).to_le_bytes());
+        }
+    }
     // Always written, as PhpSpreadsheet does: the default width of 8 characters.
     record(&mut out, DEFCOLWIDTH, &8u16.to_le_bytes());
 
@@ -171,6 +252,19 @@ fn sheet_body(sheet: &XlsSheet, sst: &mut Sst, styles: &mut Styles) -> Result<Ve
     dims.extend_from_slice(&(max_cols as u16).to_le_bytes());
     dims.extend_from_slice(&0u16.to_le_bytes());
     record(&mut out, DIMENSIONS, &dims);
+    // HORIZONTALPAGEBREAKS: unique rows, sorted; a break at row 0 is dropped, as PhpSpreadsheet does. Each break
+    // covers every column (0 to 255).
+    let breaks: std::collections::BTreeSet<usize> = sheet.page_breaks.iter().copied().filter(|&r| r > 0).collect();
+    if !breaks.is_empty() {
+        let mut data = Vec::with_capacity(2 + 6 * breaks.len());
+        data.extend_from_slice(&(breaks.len() as u16).to_le_bytes());
+        for row in breaks {
+            data.extend_from_slice(&(row as u16).to_le_bytes());
+            data.extend_from_slice(&0u16.to_le_bytes());
+            data.extend_from_slice(&0x00FFu16.to_le_bytes());
+        }
+        record(&mut out, HPAGEBREAK, &data);
+    }
     let freeze = sheet.freeze.filter(|&(row, col)| row > 1 || col > 1);
     record(&mut out, WINDOW2, &window2(freeze.is_some()));
     if let Some((row, col)) = freeze {
@@ -519,6 +613,9 @@ mod tests {
             freeze: None,
             cell_styles: BTreeMap::new(),
             column_formats: Vec::new(),
+            protection: None,
+            page_breaks: Vec::new(),
+            print_area: None,
         }
     }
 

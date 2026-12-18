@@ -1477,3 +1477,21 @@ Deviasi:
 - Urutan slot warna custom tidak sama dengan PhpSpreadsheet (PhpSpreadsheet memakai indeks terakhir yang ditulis, sehingga bisa menimpa slot yang sudah dirujuk). Warna yang terbaca kembali tetap sama.
 - Page setup, komentar, gambar, dan chart belum ditulis.
 
+
+## 65. Proteksi sheet, page break, dan print area pada ekspor XLS
+
+Tiga fitur `WithSheetProtection`, `WithPageBreaks`, dan `WithPrintArea` sekarang ditulis ke XLS.
+
+- **Proteksi.** Record `PROTECT` (0x0012) dengan nilai 1, lalu `PASSWORD` (0x0013) bila ada kata sandi. Nilai kata sandi adalah hash legacy 16-bit yang sama dengan `Shared\PasswordHasher::defaultHashPassword`, diporting di `legacy_password_hash`. Record ditulis setelah BOF, seperti urutan PhpSpreadsheet. `SCENPROTECT` dan `OBJECTPROTECT` tidak ditulis, karena API Rust tidak punya opsi itu dan PhpSpreadsheet menulisnya hanya bila opsi aktif.
+- **Page break.** Record `HPAGEBREAK` (0x001B) untuk baris yang diberi break. Baris diurutkan dan tanpa duplikat, dan break di baris 0 dibuang, seperti `Writer\Xls\Worksheet::writeBreaks`. Break mencakup kolom 0 sampai 255.
+- **Print area.** Untuk sheet dengan print area, globals berisi `SUPBOOK` internal (0x01AE), `EXTERNSHEET` (0x0017) dengan satu entri per sheet, dan record `NAME` built-in `Print_Area` (flag 0x20, nama karakter 0x06) dengan formula `ptgArea3d` (0x3B). Urutannya sama dengan PhpSpreadsheet: setelah BOUNDSHEET dan sebelum SST.
+
+Verifikasi:
+- `xls_protect_probe.php`: file Rust dan file PhpSpreadsheet sama. Sheet terproteksi, kata sandi `secret` terbaca sebagai `DAA7` di keduanya, dan page break di A5 dan A10 terbaca sama.
+- `xls_print_probe.php`: dua sheet dengan print area (`A1:B2` dan `A2:C4`) terbaca sama di file Rust dan PHP.
+- Tes Rust: 182 lulus, clippy 0 peringatan.
+
+Deviasi:
+- Pengaturan halaman (orientasi, kertas, margin, header, footer, skala) tidak ada di API export Rust, dan XLSX juga tidak menulisnya. Karena itu tidak ada yang perlu ditulis ke XLS.
+- Print area hanya satu rentang per sheet, karena `SheetSpec` menyimpan satu rentang. PhpSpreadsheet bisa menulis lebih dari satu, tetapi di API ini tidak tersedia.
+- Kata sandi dengan algoritma selain legacy belum didukung. Export ini hanya memakai legacy, yang juga dipakai PhpSpreadsheet secara default.
