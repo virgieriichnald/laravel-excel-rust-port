@@ -13,6 +13,8 @@ use crate::xlsx_io::{self, XlsxIoError};
 pub enum Format {
     Csv,
     Xlsx,
+    /// `Excel::HTML`: one table per sheet (see `html_export`).
+    Html,
 }
 
 #[derive(Debug)]
@@ -307,6 +309,20 @@ pub fn export_workbook_with_events(
             }
             on_event(ExportEvent::BeforeWriting);
             write_grid_csv(&first, sheets.first().map(|s| s.csv_options()).unwrap_or_default())
+        }
+        Format::Html => {
+            // Every sheet is written, as PhpSpreadsheet's Html writer does with writeAllSheets for
+            // WithMultipleSheets. Formats, widths, links, rich text and comments are not written.
+            let mut sheets_out: Vec<(String, Vec<Vec<Value>>)> = Vec::new();
+            for (i, sheet) in sheets.iter().enumerate() {
+                on_event(ExportEvent::BeforeSheet(i));
+                sheet_settings(*sheet)?;
+                sheets_out.push((sheet.title().unwrap_or_else(|| "Worksheet".to_string()), build_grid(*sheet)?));
+                on_event(ExportEvent::AfterSheet(i));
+            }
+            on_event(ExportEvent::BeforeWriting);
+            // The sheet list is written only for several sheets (see `html_export::write_html`).
+            Ok(crate::html_export::write_html(&sheets_out, sheets.len() > 1).into_bytes())
         }
         Format::Xlsx => {
             let mut specs: Vec<xlsx_io::SheetSpec> = Vec::new();

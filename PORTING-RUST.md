@@ -878,8 +878,8 @@ Urutan dikerjakan dari atas. Tanda `[butuh keputusan]` berarti menunggu jawaban 
 1. **Verifikasi deviasi lama** dengan probe PHP: tahun dua digit pada tanggal, `Int` di atas 2^53, URL relatif, link pada sel kosong, URL di atas 2080 karakter, dan prefix `internal:`, `mailto:`, `file://`.
 2. **Verifikasi deviasi §31–32:** break `0` dan `1048576`, rentang print area terbalik, lebih dari 1023 break. Password kosong hanya bisa diuji di Excel, jadi tetap ditandai belum diuji.
 3. **Huruf besar-kecil hex warna pada `toHtml`:** simpan penulisan asli warna agar cocok dengan PHP. Opsional.
-4. **Sheet protection:** `unprotectRange` (membuka sebagian rentang).
-5. **Export HTML:** writer dan readback PhpSpreadsheet.
+4. ~~Sheet protection: `unprotectRange`~~ (dihapus: bukan fitur Laravel-Excel, lihat §35).
+5. ~~Export HTML~~ (selesai, §35). Impor HTML belum ada.
 6. **Export ODS:** writer dan readback PhpSpreadsheet.
 7. **Event selain lifecycle:** periksa API Laravel dan padanannya di Rust.
 8. **Queue driver selain sync:** periksa API Laravel dan padanannya di Rust.
@@ -905,3 +905,21 @@ Tanggal dua digit tahun:
 - Rust mengembalikan `None` (sel tetap teks) untuk semua kasus di atas. Meniru heuristik `date_parse` belum dikerjakan. Deviasi tetap, dengan data probe ini sebagai acuan.
 
 Hasil: tes Rust 117 lulus, clippy 0 warning, PHPUnit 16 lulus (21 assert).
+
+## 35. Export HTML (`Excel::HTML`)
+
+Ditambahkan `Format::Html` (`rust/src/html_export.rs`, `export.rs`). Laravel-Excel menulis HTML dengan writer `PhpSpreadsheet\Writer\Html`, dan untuk `WithMultipleSheets` memanggil `writeAllSheets()` (`WriterFactory.php`).
+
+Yang ditulis: dokumen XHTML, daftar sheet (`<ul class="navigation">`, hanya untuk lebih dari satu sheet), dan satu `<div>` dengan `<table>` per sheet berisi `<td>` setiap sel. Sel kosong `&nbsp;`, baris baru `<br />`, boolean `TRUE`/`FALSE` dengan `data-type="b"`. Teks di-escape `&`, `<`, `>`.
+
+Verifikasi: output PHP (`e2e/tests/HtmlExportTest.php`, satu sheet dan dua sheet) dan output Rust untuk data yang sama, keduanya dibaca ulang dengan reader HTML PhpSpreadsheet (`IOFactory::createReader('Html')`, reader yang dipakai Laravel-Excel untuk impor HTML). Hasil readback identik, untuk satu sheet maupun dua sheet.
+
+Deviasi:
+- CSS gaya, kelas per sel, `@page`, dan metadata dokumen tidak ditulis. Target yang diverifikasi adalah nilai sel, bukan byte per byte.
+- Formatting (font, warna, border, lebar kolom), hyperlink, rich text, dan komentar tidak ditulis.
+- `WithMultipleSheets` dengan hanya satu sheet: PHP menulis daftar sheet, Rust tidak (Rust menentukan dari jumlah sheet). Belum diverifikasi.
+- Impor HTML belum ada. Rust mengembalikan `ImportError::HtmlImportNotSupported`.
+
+Koreksi daftar pekerjaan: `unprotectRange` (butir 4 di §33) bukan fitur Laravel-Excel. `WithSheetProtection` hanya punya `sheetProtection()`, jadi butir itu dihapus.
+
+Hasil: tes Rust 118 lulus, clippy 0 warning, PHPUnit OK (2 tes HTML baru).

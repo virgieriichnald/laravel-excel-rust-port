@@ -29,6 +29,8 @@ pub enum ImportError {
     Validation { row: usize, message: String },
     /// A sheet key from `import_workbook` matched no sheet in the file.
     SheetNotFound(String),
+    /// HTML import is not ported yet (PHP reads HTML with PhpSpreadsheet's HTML reader).
+    HtmlImportNotSupported,
     /// `WithValidation` names a rule this port does not implement (Laravel rejects unknown rules).
     UnsupportedRule(String),
     Csv(csv::Error),
@@ -147,6 +149,7 @@ pub fn import_bytes(
 ) -> Result<Vec<ImportedRow>, ImportError> {
     match format {
         Format::Csv => import_grid(&csv_io::read_csv_with(bytes, import.csv_options())?, import),
+        Format::Html => Err(ImportError::HtmlImportNotSupported),
         // The first sheet, with its hyperlinks (for `Hyperlink` columns reading the URL or tooltip).
         Format::Xlsx => {
             let (sheets, links) = xlsx_io::read_xlsx_sheets_with_links(bytes)?;
@@ -257,6 +260,7 @@ pub fn import_workbook_with_events(
             let opts = imports.first().map(|(_, i)| i.csv_options()).unwrap_or_default();
             (vec![(String::new(), csv_io::read_csv_with(bytes, opts)?)], vec![Vec::new()])
         }
+        Format::Html => return Err(ImportError::HtmlImportNotSupported),
         Format::Xlsx => xlsx_io::read_xlsx_sheets_with_links(bytes)?,
     };
 
