@@ -5,6 +5,7 @@
 //! CSV and XLSX read/write, and the export/import events. Behaviour is checked against
 //! PHP 8.3 + maatwebsite/excel 4.x; see PORTING-RUST.md for the status and deviations.
 
+pub mod chart;
 pub mod colour;
 pub mod drawing;
 pub mod column;

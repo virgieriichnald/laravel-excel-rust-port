@@ -13,7 +13,7 @@ Port Rust dari [maatwebsite/excel](https://github.com/Maatwebsite/Laravel-Excel)
 
 ```bash
 cd rust
-cargo test          # 135 tes unit
+cargo test          # 139 tes unit
 cargo clippy --all-targets
 ```
 
@@ -39,7 +39,7 @@ Verifikasi terhadap PHP butuh PHP 8.3 dan dependency Composer. `verification/php
 - Queue driver `sync`.
 
 ### Belum dikerjakan
-- **Chart** (`WithCharts`).
+- **Chart** (`WithCharts`): kolom, bertumpuk, batang, garis, area, pie, doughnut (§42). Belum: scatter, bubble, combo, data label.
 - **Model import:** perlu keputusan, trait persist sendiri atau integrasi `sqlx`.
 - **Impor PDF dan export/impor XLS (BIFF).**
 - **Event selain lifecycle, dan queue driver selain sync.**

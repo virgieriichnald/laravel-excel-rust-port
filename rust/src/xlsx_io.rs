@@ -2,7 +2,10 @@ use crate::style::{CellStyle, StyleRange};
 use crate::value::Value;
 use calamine::{open_workbook_from_rs, Data, Reader, Xlsx};
 use crate::rich_text::RichRun;
-use rust_xlsxwriter::{Color, Format, FormatScript, FormatUnderline, Image, Note, ProtectionOptions, Workbook, XlsxError};
+use rust_xlsxwriter::{
+    Chart, ChartLegendPosition, ChartRange, ChartType, Color, Format, FormatScript, FormatUnderline, Image, Note,
+    ProtectionOptions, Workbook, XlsxError,
+};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::io::Cursor;
@@ -48,6 +51,8 @@ pub struct SheetSpec {
     pub comments: Vec<CellComment>,
     /// `WithDrawings`: images on the sheet.
     pub drawings: Vec<DrawingSpec>,
+    /// `WithCharts`: charts on the sheet; their ranges are on this sheet.
+    pub charts: Vec<crate::chart::ResolvedChart>,
 }
 
 /// An image anchored to a cell (1-based row and column), with its offset and size in pixels.
@@ -183,6 +188,30 @@ fn valid_column(col: usize) -> bool {
 
 /// Writes one or more fully specified sheets into an XLSX file and returns its bytes.
 /// Empty or duplicate titles fall back to `Worksheet`, `Worksheet1`, ... as PhpSpreadsheet does.
+fn chart_type(kind: crate::chart::ChartKind) -> ChartType {
+    use crate::chart::ChartKind;
+    match kind {
+        ChartKind::Column => ChartType::Column,
+        ChartKind::ColumnStacked => ChartType::ColumnStacked,
+        ChartKind::Bar => ChartType::Bar,
+        ChartKind::Line => ChartType::Line,
+        ChartKind::Area => ChartType::Area,
+        ChartKind::Pie => ChartType::Pie,
+        ChartKind::Doughnut => ChartType::Doughnut,
+    }
+}
+
+fn legend_position(position: crate::chart::LegendPosition) -> ChartLegendPosition {
+    use crate::chart::LegendPosition;
+    match position {
+        LegendPosition::Top => ChartLegendPosition::Top,
+        LegendPosition::Bottom => ChartLegendPosition::Bottom,
+        LegendPosition::Left => ChartLegendPosition::Left,
+        LegendPosition::Right => ChartLegendPosition::Right,
+        LegendPosition::TopRight => ChartLegendPosition::TopRight,
+    }
+}
+
 pub fn write_sheet_specs(specs: &[SheetSpec]) -> Result<Vec<u8>, XlsxIoError> {
     let mut workbook = Workbook::new();
     let names = sheet_names(&specs.iter().map(|s| s.title.clone()).collect::<Vec<_>>());
@@ -363,6 +392,44 @@ pub fn write_sheet_specs(specs: &[SheetSpec]) -> Result<Vec<u8>, XlsxIoError> {
                 image
             };
             sheet.insert_image_with_offset((d.row - 1) as u32, (d.col - 1) as u16, &image, d.offset_x, d.offset_y)?;
+        }
+
+        // Charts: each series reads ranges of this sheet; the sheet name is the final (cleaned) one.
+        for c in &spec.charts {
+            let mut chart = Chart::new(chart_type(c.kind));
+            let range = |r: crate::chart::CellRange| {
+                ChartRange::new_from_range(name.as_str(), (r.first_row - 1) as u32, (r.first_col - 1) as u16, (r.last_row - 1) as u32, (r.last_col - 1) as u16)
+            };
+            for s in &c.series {
+                let series = chart.add_series();
+                if let Some(label) = &s.name {
+                    series.set_name(label.as_str());
+                }
+                if let Some(cat) = s.categories {
+                    series.set_categories(&range(cat));
+                }
+                series.set_values(&range(s.values));
+            }
+            chart.set_name(c.name.as_str());
+            if let Some(title) = &c.title {
+                chart.title().set_name(title.as_str());
+            }
+            if let Some(title) = &c.x_axis_title {
+                chart.x_axis().set_name(title.as_str());
+            }
+            if let Some(title) = &c.y_axis_title {
+                chart.y_axis().set_name(title.as_str());
+            }
+            match c.legend {
+                None => {
+                    chart.legend().set_hidden();
+                }
+                Some(position) => {
+                    chart.legend().set_position(legend_position(position));
+                }
+            }
+            chart.set_width(c.width).set_height(c.height);
+            sheet.insert_chart_with_offset((c.row - 1) as u32, (c.col - 1) as u16, &chart, c.offset_x, c.offset_y)?;
         }
 
         // Comments: notes on the cells of commentable columns.

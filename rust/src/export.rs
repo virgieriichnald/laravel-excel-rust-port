@@ -35,6 +35,10 @@ pub enum ExportError {
     InvalidDrawingCoordinates(String),
     /// A drawing's image file does not exist.
     DrawingFileNotFound(String),
+    /// A chart's top-left cell is not a cell (e.g. `"A0"`).
+    InvalidChartPosition(String),
+    /// A chart series' range is not a cell or a cell range (e.g. `"B2:"`).
+    InvalidChartRange(String),
     /// A print area that is not `A1:B2` (one range, two cell references, no `$`, ordered).
     InvalidPrintArea(String),
     /// A `WithPageBreaks` row that Excel cannot hold (must be below 1048576).
@@ -134,6 +138,11 @@ pub trait Export {
 
     /// `WithDrawings`: images on the sheet (XLSX only).
     fn drawings(&self) -> Vec<crate::drawing::Drawing> {
+        Vec::new()
+    }
+
+    /// `WithCharts`: charts on the sheet (XLSX only).
+    fn charts(&self) -> Vec<crate::chart::Chart> {
         Vec::new()
     }
 
@@ -407,6 +416,7 @@ pub fn export_workbook_with_events(
                 }
                 let (protection, page_breaks, print_area) = sheet_settings(*sheet)?;
                 let parts = build_sheet(*sheet)?;
+                let charts = sheet.charts().iter().map(crate::chart::resolve).collect::<Result<Vec<_>, _>>()?;
                 let mut drawings = Vec::new();
                 for d in sheet.drawings() {
                     let (row, col) = crate::column_ref::parse_cell(&d.coordinates)
@@ -426,6 +436,7 @@ pub fn export_workbook_with_events(
                 }
                 specs.push(xlsx_io::SheetSpec {
                     drawings,
+                    charts,
                     protection,
                     page_breaks,
                     print_area,
@@ -477,6 +488,49 @@ fn write_grid_csv(grid: &[Vec<Value>], opts: crate::csv_io::CsvOptions) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn charts_are_written_into_the_sheet_package() {
+        use crate::chart::{Chart, ChartKind, ChartSeries, LegendPosition};
+        struct WithChart;
+        impl Export for WithChart {
+            fn rows(&self) -> Vec<Vec<Value>> {
+                vec![vec![Value::Str("Month".into()), Value::Int(10)], vec![Value::Str("Jan".into()), Value::Int(20)]]
+            }
+            fn charts(&self) -> Vec<Chart> {
+                let mut chart = Chart::new("c1", ChartKind::Column, "D2");
+                chart.title = Some("Monthly".into());
+                chart.legend = Some(LegendPosition::Bottom);
+                chart.series = vec![ChartSeries { name: Some("Sales".into()), categories: Some("A2:A3".into()), values: "B2:B3".into() }];
+                vec![chart]
+            }
+        }
+        let bytes = export_bytes(&WithChart, Format::Xlsx).unwrap();
+        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+        let mut xml = String::new();
+        std::io::Read::read_to_string(&mut zip.by_name("xl/charts/chart1.xml").unwrap(), &mut xml).unwrap();
+        assert!(xml.contains("<c:barChart>"));
+        assert!(xml.contains("Monthly"));
+        // No title set: the sheet is "Worksheet", as in the export code.
+        assert!(xml.contains("Worksheet!$B$2:$B$3"));
+    }
+
+    #[test]
+    fn invalid_chart_range_is_an_error() {
+        use crate::chart::{Chart, ChartKind, ChartSeries};
+        struct Bad;
+        impl Export for Bad {
+            fn rows(&self) -> Vec<Vec<Value>> {
+                vec![vec![Value::Int(1)]]
+            }
+            fn charts(&self) -> Vec<Chart> {
+                let mut chart = Chart::new("c1", ChartKind::Line, "D2");
+                chart.series = vec![ChartSeries { name: None, categories: None, values: "B:".into() }];
+                vec![chart]
+            }
+        }
+        assert!(matches!(export_bytes(&Bad, Format::Xlsx), Err(ExportError::InvalidChartRange(_))));
+    }
 
     #[test]
     fn pdf_export_is_a_pdf_document() {

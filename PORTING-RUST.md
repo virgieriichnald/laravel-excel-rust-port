@@ -1061,3 +1061,21 @@ Deviasi:
 - Dua ukuran yang diisi dipakai apa adanya, tidak mengikuti urutan pemanggilan PhpSpreadsheet.
 
 Yang belum: chart (`WithCharts`).
+
+## 42. Chart (`WithCharts`): diagram di sheet XLSX
+
+Hasil: `Export::charts()` mengembalikan `chart::Chart`. Jenisnya: kolom, kolom bertumpuk, batang, garis, area, pie, doughnut. Setiap chart punya judul, judul sumbu x dan y, legenda (atau tanpa legenda), beberapa seri, dan posisi serta ukuran. Hanya XLSX yang menulisnya.
+
+Seri: nama literal (opsional), rentang kategori (opsional), dan rentang nilai. Rentang ada di sheet yang sama dengan chart, ditulis sebagai `"B2:B4"` atau `"$B$2"`. Nama sheet ditambahkan oleh writer dengan nama akhir sheet, jadi tetap benar meski judul sheet dibersihkan.
+
+Verifikasi: chart yang sama dibuat dua kali, dengan Laravel `WithCharts` (PHP) dan dengan Rust. Keduanya dibaca PhpSpreadsheet (`setIncludeCharts(true)`). Dibandingkan: tipe grup (`barChart`, `pieChart`), arah (`col`), pengelompokan (`clustered`), judul, judul sumbu x dan y, legenda (`b`, `r`), posisi kiri-atas dan kanan-bawah (`E1`→`K16`, `E18`→`K33`), dan referensi rentang tiap seri. Diff hanya menunjukkan deviasi di bawah.
+
+Deviasi:
+- **Posisi dan ukuran.** PhpSpreadsheet memakai sel kiri-atas dan kanan-bawah. Rust memakai sel kiri-atas plus ukuran dalam piksel (default 480×288). Dengan ukuran 384×300 hasilnya sama dengan `E1`→`K16` pada lebar kolom dan tinggi baris default. Ukuran lain harus dihitung manual.
+- **Penulisan referensi sheet.** PhpSpreadsheet menulis `'Sales'!$A$2:$A$4`. `rust_xlsxwriter` menulis `Sales!$A$2:$A$4` karena nama tanpa spasi tidak perlu kutip. Keduanya valid di Excel.
+- **Cache nilai.** `rust_xlsxwriter` menulis cache nilai seri, PhpSpreadsheet tidak. Excel menghitung ulang dari sel, jadi tidak ada efek visual.
+- **Nama seri literal.** PhpSpreadsheet menulis `<c:tx><c:strRef><c:f/>…` dan pembacanya mengenali nama itu. `rust_xlsxwriter` menulis `<c:tx><c:v>Sales</c:v>`. Excel membaca keduanya sebagai nama yang sama, tetapi pembaca PhpSpreadsheet mengembalikan `null` untuk nama versi Rust.
+- **Nama objek chart** (`chart1`, `share`) tidak terbaca oleh PhpSpreadsheet di kedua file, jadi tidak bisa dibandingkan.
+- **Tidak didukung:** scatter, bubble, stock, radar, combo chart, sumbu sekunder, data label, warna dan gaya per seri, `WithCharts` di sheet non-XLSX.
+
+Tes Rust: rentang dan posisi, error untuk posisi atau rentang tidak valid, dan paket XLSX yang berisi `barChart` serta judul.
