@@ -1079,3 +1079,37 @@ Deviasi:
 - **Tidak didukung:** scatter, bubble, stock, radar, combo chart, sumbu sekunder, data label, warna dan gaya per seri, `WithCharts` di sheet non-XLSX.
 
 Tes Rust: rentang dan posisi, error untuk posisi atau rentang tidak valid, dan paket XLSX yang berisi `barChart` serta judul.
+
+## 43. Event selain lifecycle: `AfterChunk` dan `ImportFailed` pada impor
+
+Yang dicek di Laravel 4.x (`src/Events/*`, `Reader`, `ChunkReader`, `ReadChunk`, `AppendQueryToSheet`, `AfterImportJob`):
+
+| Event | Dipicu oleh | Dikerjakan di Rust |
+|---|---|---|
+| `AfterChunk` (impor) | `ReadChunk`, setiap chunk `WithChunkReading` | Ya (`ImportEvent::AfterChunk`) |
+| `ImportFailed` | `Reader::read` (jalur biasa), `ReadChunk::failed` dan `AfterImportJob::failed` (queue) | Ya, jalur biasa (`ImportEvent::ImportFailed`) |
+| `AfterChunk` (ekspor) | `AppendQueryToSheet`, job ekspor `FromQuery` | Tidak, lihat di bawah |
+| `AfterBatch` | `ModelImporter`, impor model | Tidak, menunggu keputusan model import (§33 butir 11) |
+
+Urutan event diukur dengan probe PHP (`EventsProbeTest`, Laravel 4.x, PHP 8.3), tiap skenario di proses terpisah:
+- **Impor biasa** (tanpa `WithChunkReading`), file valid: `BeforeImport`, `BeforeSheet`, `AfterSheet`, `AfterImport`.
+- **Impor biasa**, file rusak: hanya `ImportFailed` (berisi `Reader\Exception`), lalu exception dilempar. `BeforeImport` tidak terpicu karena gagal sebelum sheet dimuat.
+- **Impor chunk** (sinkron), 6 baris sheet tanpa heading, chunk 2: `BeforeImport`, lalu per chunk `BeforeSheet`, `AfterSheet`, `AfterChunk(startRow)` dengan startRow 1, 3, 5. Tidak ada `BeforeSheet`/`AfterSheet` di luar chunk.
+- **Impor chunk** dengan heading row 1: startRow 2, 4, 6.
+- **Impor chunk**, file rusak: `BeforeImport`, lalu exception. Tidak ada `ImportFailed`. Dengan dispatch sinkron, `ReadChunk::failed` tidak dipanggil, jadi event itu hanya muncul lewat queue.
+
+Yang diimplementasikan:
+- `ImportEvent` tidak lagi `Copy` karena `ImportFailed(String)` membawa teks error. Teksnya diambil dari format `Debug` `ImportError`, karena `ImportError` tidak punya `Display`. Isi teks tidak dibandingkan dengan PHP.
+- Impor chunk memancarkan `BeforeSheet`/`AfterSheet` per window dan `AfterChunk(baris pertama)`, dengan urutan di atas. Output tetap sama dengan pembacaan tanpa chunk (sudah diuji di §12).
+- `ImportFailed` dipancarkan saat error, kecuali jika ada import chunk dalam daftar. Error sebelum `BeforeImport` (format tidak dikenal, aturan tidak didukung) juga memicu `ImportFailed`, sama dengan jalur biasa di PHP.
+
+Tes Rust: `chunked_import_events_match_laravel_order` (dua kasus: tanpa heading dan dengan heading, sama dengan probe), `failed_import_raises_import_failed_unless_chunked`.
+
+Deviasi:
+- `ImportFailed` dengan `WithChunkReading` tidak dipancarkan. Ini mengikuti PHP sinkron. Di queue, PHP memanggil `failed()` yang Rust tidak punya.
+- Aturan tidak didukung dicek sebelum `BeforeImport`. PHP melemparnya di dalam `Sheet::import`, setelah `BeforeImport`. Urutan event berbeda pada kasus ini.
+- Sheet dengan chunk dianggap berisi baris sampai `grid.len()`. PHP memakai `getHighestRow()`, yang bisa berbeda jika ada baris kosong di ujung.
+
+Tidak dikerjakan:
+- `AfterChunk` ekspor. Rust tidak punya `query()` (`FromQuery` adalah Eloquent), jadi tidak ada chunk query untuk dipancarkan.
+- `AfterBatch`, `ImportFailed` di queue, dan event `WithEvents` untuk queue driver. Menunggu keputusan model import dan queue (§33 butir 8 dan 11).

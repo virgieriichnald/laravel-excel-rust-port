@@ -118,11 +118,11 @@ pub trait Import {
     }
 }
 
-/// Reads the data rows of `grid` in windows of `chunk` rows and concatenates them.
-/// Each window reuses the same heading row, so headings still apply.
-fn read_chunked(grid: &[Vec<Value>], opts: &ReadOptions, chunk: Option<usize>) -> Vec<crate::row::Row> {
+/// The reads of a sheet: one whole read when unchunked (`None`), or one read per window of `chunk` rows
+/// (`Some(first sheet row)`). Each window reuses the same heading row, so headings still apply.
+fn read_windows(grid: &[Vec<Value>], opts: &ReadOptions, chunk: Option<usize>) -> Vec<(Option<usize>, ReadOptions)> {
     let Some(step) = chunk.filter(|c| *c >= 1) else {
-        return read_rows(grid, opts);
+        return vec![(None, opts.clone())];
     };
     let first = opts.first_data_row();
     let last = opts.last_data_row(grid.len());
@@ -137,7 +137,7 @@ fn read_chunked(grid: &[Vec<Value>], opts: &ReadOptions, chunk: Option<usize>) -
         let mut window = opts.clone();
         window.start_row = Some(start);
         window.limit = Some(end - start + 1);
-        out.extend(read_rows(grid, &window));
+        out.push((Some(start), window));
         start = end + 1;
     }
     out
@@ -192,6 +192,19 @@ pub fn import_grid_with_links(
     cells: &SheetCells,
     import: &dyn Import,
 ) -> Result<Vec<ImportedRow>, ImportError> {
+    import_sheet(grid, cells, import, 0, &mut |_| {})
+}
+
+/// Reads one sheet and reports its events: `BeforeSheet`/`AfterSheet` around an unchunked read, or
+/// around each chunk followed by `AfterChunk(first sheet row)` when the import chunks (as PHP's
+/// `ReadChunk` does, with no sheet events outside the chunks).
+fn import_sheet(
+    grid: &[Vec<Value>],
+    cells: &SheetCells,
+    import: &dyn Import,
+    slot: usize,
+    on_event: &mut dyn FnMut(ImportEvent),
+) -> Result<Vec<ImportedRow>, ImportError> {
     let opts = import.options();
     let columns = import.columns();
     let rules = import.rules();
@@ -200,32 +213,39 @@ pub fn import_grid_with_links(
     }
     let mut out = Vec::new();
 
-    for raw in read_chunked(grid, &opts, import.chunk_size()) {
-        let cells = match &columns {
-            // Without a heading row, columns are positional; with one, they match by heading.
-            Some(cols) if opts.heading_row.filter(|h| *h >= 1).is_none() => raw.read_positional_linked(cols, cells),
-            Some(cols) => raw.read_with_columns_linked(cols, cells),
-            None => raw.cells.clone(),
-        };
-        if import.is_empty_when(&cells) {
-            continue;
-        }
-        let cells = import.map(cells);
-        let checked = validation::validate(&rules, &cells).and_then(|()| import.validate(&cells));
-        match checked {
-            Ok(()) => out.push(ImportedRow {
-                number: raw.number,
-                cells,
-            }),
-            Err(message) => {
-                if import.skip_on_failure() {
-                    continue;
-                }
-                return Err(ImportError::Validation {
-                    row: raw.number,
-                    message,
-                });
+    for (chunk_start, window) in read_windows(grid, &opts, import.chunk_size()) {
+        on_event(ImportEvent::BeforeSheet(slot));
+        for raw in read_rows(grid, &window) {
+            let cells = match &columns {
+                // Without a heading row, columns are positional; with one, they match by heading.
+                Some(cols) if opts.heading_row.filter(|h| *h >= 1).is_none() => raw.read_positional_linked(cols, cells),
+                Some(cols) => raw.read_with_columns_linked(cols, cells),
+                None => raw.cells.clone(),
+            };
+            if import.is_empty_when(&cells) {
+                continue;
             }
+            let cells = import.map(cells);
+            let checked = validation::validate(&rules, &cells).and_then(|()| import.validate(&cells));
+            match checked {
+                Ok(()) => out.push(ImportedRow {
+                    number: raw.number,
+                    cells,
+                }),
+                Err(message) => {
+                    if import.skip_on_failure() {
+                        continue;
+                    }
+                    return Err(ImportError::Validation {
+                        row: raw.number,
+                        message,
+                    });
+                }
+            }
+        }
+        on_event(ImportEvent::AfterSheet(slot));
+        if let Some(start) = chunk_start {
+            on_event(ImportEvent::AfterChunk(start));
         }
     }
     Ok(out)
@@ -236,12 +256,18 @@ pub fn import_grid_with_links(
 /// Lifecycle events of an import, as Laravel-Excel raises them: `BeforeImport`, then
 /// `BeforeSheet`/`AfterSheet` for each sheet that is read, then `AfterImport`. The sheet index is the
 /// position in the `imports` slice. Unknown sheets that are skipped raise no events.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// A chunked import (`WithChunkReading`) raises `BeforeSheet`/`AfterSheet` around each chunk, then
+/// `AfterChunk` with the chunk's first sheet row. A failure raises `ImportFailed` with the error text
+/// (not for chunked imports, which PHP reports only through queued jobs).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ImportEvent {
     BeforeImport,
     BeforeSheet(usize),
     AfterSheet(usize),
+    AfterChunk(usize),
     AfterImport,
+    ImportFailed(String),
 }
 
 pub fn import_workbook(
@@ -261,6 +287,21 @@ fn wants_rich(import: &dyn Import) -> bool {
 }
 
 pub fn import_workbook_with_events(
+    format: Format,
+    bytes: &[u8],
+    imports: &[(SheetKey, &dyn Import)],
+    on_event: &mut dyn FnMut(ImportEvent),
+) -> Result<Vec<Vec<ImportedRow>>, ImportError> {
+    let result = read_workbook(format, bytes, imports, on_event);
+    if let Err(e) = &result {
+        if !imports.iter().any(|(_, import)| import.chunk_size().is_some()) {
+            on_event(ImportEvent::ImportFailed(format!("{e:?}")));
+        }
+    }
+    result
+}
+
+fn read_workbook(
     format: Format,
     bytes: &[u8],
     imports: &[(SheetKey, &dyn Import)],
@@ -320,9 +361,7 @@ pub fn import_workbook_with_events(
             None => RichMap::new(),
         };
         let cells = SheetCells { links: xlsx_io::link_map(&sheet_links[index]), rich };
-        on_event(ImportEvent::BeforeSheet(slot));
-        results.push(import_grid_with_links(grid, &cells, *import)?);
-        on_event(ImportEvent::AfterSheet(slot));
+        results.push(import_sheet(grid, &cells, *import, slot, on_event)?);
     }
     on_event(ImportEvent::AfterImport);
     Ok(results)
@@ -674,6 +713,86 @@ mod tests {
             multi,
             vec![BeforeImport, BeforeSheet(0), AfterSheet(0), BeforeSheet(1), AfterSheet(1), AfterImport]
         );
+    }
+
+    #[test]
+    fn chunked_import_events_match_laravel_order() {
+        // Recorded from Laravel-Excel 4.x (PHP 8.3): 6 sheet rows, no heading row, chunk size 2.
+        use ImportEvent::*;
+        struct Chunks;
+        impl Import for Chunks {
+            fn options(&self) -> ReadOptions {
+                // No heading row, as in the PHP probe (no WithHeadingRow).
+                ReadOptions {
+                    heading_row: None,
+                    skip_empty_rows: true,
+                    ..Default::default()
+                }
+            }
+            fn chunk_size(&self) -> Option<usize> {
+                Some(2)
+            }
+        }
+        let csv = b"a,1\nb,2\nc,3\nd,4\ne,5\nf,6\n";
+        let mut seen = Vec::new();
+        import_workbook_with_events(Format::Csv, csv, &[(SheetKey::Index(0), &Chunks)], &mut |e| seen.push(e)).unwrap();
+        assert_eq!(
+            seen,
+            vec![
+                BeforeImport,
+                BeforeSheet(0),
+                AfterSheet(0),
+                AfterChunk(1),
+                BeforeSheet(0),
+                AfterSheet(0),
+                AfterChunk(3),
+                BeforeSheet(0),
+                AfterSheet(0),
+                AfterChunk(5),
+                AfterImport,
+            ]
+        );
+
+        // With a heading row (row 1), the chunks start at sheet rows 2, 4 and 6 (PHP probe, same data).
+        struct Headed;
+        impl Import for Headed {
+            fn options(&self) -> ReadOptions {
+                ReadOptions {
+                    heading_row: Some(1),
+                    skip_empty_rows: true,
+                    ..Default::default()
+                }
+            }
+            fn chunk_size(&self) -> Option<usize> {
+                Some(2)
+            }
+        }
+        let mut headed = Vec::new();
+        import_workbook_with_events(Format::Csv, csv, &[(SheetKey::Index(0), &Headed)], &mut |e| headed.push(e)).unwrap();
+        let chunk_starts: Vec<&ImportEvent> = headed.iter().filter(|e| matches!(e, AfterChunk(_))).collect();
+        assert_eq!(chunk_starts, vec![&AfterChunk(2), &AfterChunk(4), &AfterChunk(6)]);
+    }
+
+    #[test]
+    fn failed_import_raises_import_failed_unless_chunked() {
+        use ImportEvent::*;
+        let garbage = b"not a spreadsheet";
+        let mut plain = Vec::new();
+        let result = import_workbook_with_events(Format::Xlsx, garbage, &[(SheetKey::Index(0), &Plain)], &mut |e| plain.push(e));
+        assert!(result.is_err());
+        assert_eq!(plain.len(), 1);
+        assert!(matches!(&plain[0], ImportFailed(message) if !message.is_empty()));
+
+        struct Chunks;
+        impl Import for Chunks {
+            fn chunk_size(&self) -> Option<usize> {
+                Some(2)
+            }
+        }
+        let mut chunked = Vec::new();
+        let result = import_workbook_with_events(Format::Xlsx, garbage, &[(SheetKey::Index(0), &Chunks)], &mut |e| chunked.push(e));
+        assert!(result.is_err());
+        assert!(chunked.is_empty());
     }
 
     #[test]
