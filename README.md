@@ -13,7 +13,7 @@ Port Rust dari [maatwebsite/excel](https://github.com/Maatwebsite/Laravel-Excel)
 
 ```bash
 cd rust
-cargo test          # 118 tes unit
+cargo test          # 124 tes unit
 cargo clippy --all-targets
 ```
 
@@ -29,6 +29,7 @@ Verifikasi terhadap PHP butuh PHP 8.3 dan dependency Composer. `verification/php
 - Komentar kolom (`comment()`): 8 sel dibaca identik dengan PHP.
 - Proteksi sheet (dengan dan tanpa password), page break, dan print area (satu rentang).
 - Ekspor HTML (`Excel::HTML`): nilai sel dan struktur tabel per sheet, diverifikasi dengan reader HTML PhpSpreadsheet. CSS gaya tidak ditulis.
+- Impor HTML: nilai sel dan kursor baris/kolom mengikuti `Reader\Html` PhpSpreadsheet, 12 file uji identik. Gaya, gambar, dan komentar tidak dibaca.
 - Freeze pane, lebar kolom, dan style per rentang.
 - Lifecycle events (`BeforeExport`, `BeforeSheet`, `AfterSheet`, `BeforeWriting`).
 - Queue driver `sync`.
@@ -36,7 +37,6 @@ Verifikasi terhadap PHP butuh PHP 8.3 dan dependency Composer. `verification/php
 ### Belum dikerjakan
 - **Drawing dan chart.**
 - **Model import:** perlu keputusan, trait persist sendiri atau integrasi `sqlx`.
-- **Impor HTML.** Ekspor HTML sudah ada.
 - **Export ODS, XLS (BIFF), dan PDF.** PDF butuh dompdf, yang belum ada di `vendor/` PHP. Keputusan menambahkannya belum diambil.
 - **Event selain lifecycle, dan queue driver selain sync.**
 - Break `0` dan `1048576`, serta lebih dari 1023 break unik (lihat §31–32).

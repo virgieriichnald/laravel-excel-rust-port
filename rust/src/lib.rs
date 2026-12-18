@@ -14,6 +14,7 @@ pub mod export;
 pub mod heading;
 pub mod html_colours;
 pub mod html_export;
+pub mod html_import;
 pub mod import;
 pub mod rich_import;
 pub mod rich_text;

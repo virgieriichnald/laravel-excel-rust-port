@@ -31,7 +31,7 @@ pub fn plain_text(runs: &[RichRun]) -> String {
 }
 
 #[derive(Debug)]
-enum Event {
+pub(crate) enum Event {
     Text(String),
     Start(String, Vec<(String, String)>),
     End(String),
@@ -40,7 +40,7 @@ enum Event {
 const VOID: &[&str] = &["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"];
 
 /// PHP `trim()` default characters.
-fn php_trim(s: &str) -> &str {
+pub(crate) fn php_trim(s: &str) -> &str {
     s.trim_matches(|c| matches!(c, ' ' | '\t' | '\n' | '\r' | '\0' | '\x0B'))
 }
 
@@ -165,7 +165,7 @@ fn decode_entities(s: &str) -> String {
 }
 
 /// Splits HTML into text, start and end events. Comments and declarations end a text node.
-fn tokenize(html: &str) -> Vec<Event> {
+pub(crate) fn tokenize(html: &str) -> Vec<Event> {
     let chars: Vec<char> = html.chars().collect();
     let mut events = Vec::new();
     let mut text = String::new();

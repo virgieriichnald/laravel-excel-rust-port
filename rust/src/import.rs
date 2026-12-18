@@ -29,8 +29,6 @@ pub enum ImportError {
     Validation { row: usize, message: String },
     /// A sheet key from `import_workbook` matched no sheet in the file.
     SheetNotFound(String),
-    /// HTML import is not ported yet (PHP reads HTML with PhpSpreadsheet's HTML reader).
-    HtmlImportNotSupported,
     /// `WithValidation` names a rule this port does not implement (Laravel rejects unknown rules).
     UnsupportedRule(String),
     Csv(csv::Error),
@@ -149,7 +147,8 @@ pub fn import_bytes(
 ) -> Result<Vec<ImportedRow>, ImportError> {
     match format {
         Format::Csv => import_grid(&csv_io::read_csv_with(bytes, import.csv_options())?, import),
-        Format::Html => Err(ImportError::HtmlImportNotSupported),
+        // The whole document is one sheet (PhpSpreadsheet's HTML reader loads every table into sheet 0).
+        Format::Html => import_grid(&crate::html_import::read_html_grid(&String::from_utf8_lossy(bytes)), import),
         // The first sheet, with its hyperlinks (for `Hyperlink` columns reading the URL or tooltip).
         Format::Xlsx => {
             let (sheets, links) = xlsx_io::read_xlsx_sheets_with_links(bytes)?;
@@ -260,7 +259,7 @@ pub fn import_workbook_with_events(
             let opts = imports.first().map(|(_, i)| i.csv_options()).unwrap_or_default();
             (vec![(String::new(), csv_io::read_csv_with(bytes, opts)?)], vec![Vec::new()])
         }
-        Format::Html => return Err(ImportError::HtmlImportNotSupported),
+        Format::Html => (vec![(String::new(), crate::html_import::read_html_grid(&String::from_utf8_lossy(bytes)))], vec![Vec::new()]),
         Format::Xlsx => xlsx_io::read_xlsx_sheets_with_links(bytes)?,
     };
 
@@ -337,6 +336,23 @@ mod tests {
                 ..Default::default()
             }
         }
+    }
+
+    #[test]
+    fn html_import_reads_the_document_as_one_sheet() {
+        // PhpSpreadsheet's HTML reader loads every table into sheet 0; row numbers follow the grid.
+        let html = b"<html><body><table><tr><td>Ann</td><td>3</td></tr><tr><td>Bob</td><td>7</td></tr></table></body></html>";
+        struct NoHeading;
+        impl Import for NoHeading {
+            fn options(&self) -> ReadOptions {
+                ReadOptions { heading_row: None, ..Default::default() }
+            }
+        }
+        let rows = import_bytes(Format::Html, html, &NoHeading).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].number, 1);
+        assert!(rows[0].cells.values().any(|v| *v == Value::Str("Ann".into())), "{:?}", rows[0]);
+        assert!(rows[1].cells.values().any(|v| *v == Value::Str("7".into())), "{:?}", rows[1]);
     }
 
     #[test]

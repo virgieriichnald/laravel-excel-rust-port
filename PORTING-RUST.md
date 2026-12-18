@@ -879,7 +879,7 @@ Urutan dikerjakan dari atas. Tanda `[butuh keputusan]` berarti menunggu jawaban 
 2. **Verifikasi deviasi §31–32:** break `0` dan `1048576`, rentang print area terbalik, lebih dari 1023 break. Password kosong hanya bisa diuji di Excel, jadi tetap ditandai belum diuji.
 3. **Huruf besar-kecil hex warna pada `toHtml`:** simpan penulisan asli warna agar cocok dengan PHP. Opsional.
 4. ~~Sheet protection: `unprotectRange`~~ (dihapus: bukan fitur Laravel-Excel, lihat §35).
-5. ~~Export HTML~~ (selesai, §35). Impor HTML belum ada.
+5. ~~Export HTML~~ (selesai, §35). ~~Impor HTML~~ (selesai, §36).
 6. **Export ODS:** writer dan readback PhpSpreadsheet.
 7. **Event selain lifecycle:** periksa API Laravel dan padanannya di Rust.
 8. **Queue driver selain sync:** periksa API Laravel dan padanannya di Rust.
@@ -923,3 +923,22 @@ Deviasi:
 Koreksi daftar pekerjaan: `unprotectRange` (butir 4 di §33) bukan fitur Laravel-Excel. `WithSheetProtection` hanya punya `sheetProtection()`, jadi butir itu dihapus.
 
 Hasil: tes Rust 118 lulus, clippy 0 warning, PHPUnit OK (2 tes HTML baru).
+
+## 36. Impor HTML (`Excel::import` dengan file `.html`)
+
+Ditambahkan `rust/src/html_import.rs`. Laravel-Excel membaca HTML dengan `PhpSpreadsheet\Reader\Html` (`Sheet::fromView` dan jalur impor), dan reader itu memuat seluruh dokumen ke sheet 0: setiap tabel, list, dan blok diproses berurutan, dengan kursor baris dan kolom.
+
+Yang diikuti dari `Reader/Html.php`: urutan handler (`body`, `title`, `span/div/font/i/em/strong/b`, `hr`, `br`, `a`, `h1–h6/ol/ul/p`, `li`, `img`, `table`, `tr/col`, `td/th`, lainnya diproses sebagai anak); kursor (`table` menyimpan kolom awal per level, `tr` menaikkan baris, `td` menaikkan kolom dan melewati sel yang tertutup rowspan); `colspan` dan `rowspan`; teks dipangkas dan spasi berurutan dijadikan satu; `\u00a0` tunggal dianggap kosong; teks yang masih tertunda di akhir dokumen tidak pernah ditulis (tidak ada flush terakhir); `data-type="b"` dengan `TRUE`/`1`/`FALSE`/`0` menjadi boolean; kelas `comment` diabaikan.
+
+Tokenizer dan entitas memakai `rich_text::tokenize` yang sama dengan rich text. Sebuah pohon DOM dibangun dengan penutupan implisit untuk `<p>`, `<li>`, `<tr>`, `<td>`, `<th>`, dan end tag yang tidak punya pasangan diabaikan. Tanpa `<body>`, kursor mulai di baris 1 (libxml menambahkan body implisit).
+
+Verifikasi: 12 file HTML (keluaran ekspor PHP dan Rust, serta file uji dengan tag huruf besar, `<br/>`, atribut tanpa tanda kutip, tabel bersarang, colspan dan rowspan, list, `<hr>`, `<p>` tidak ditutup, teks di luar tabel, dan `data-type`). Grid Rust dibandingkan dengan keluaran `IOFactory::createReader('Html')->load()` PhpSpreadsheet (reader yang dipakai Laravel-Excel). Hasilnya 12 dari 12 identik, setelah baris kosong di akhir diabaikan dan lebar baris disamakan.
+
+Deviasi:
+- Hanya nilai sel yang dibaca. Gaya, gambar, komentar, dan formatting merge tidak dibaca.
+- Nilai sel diperlakukan sebagai teks, sama seperti impor CSV di port ini. PhpSpreadsheet menjalankan value binder (`setCellValue`) yang mengubah teks numerik menjadi angka. Ini belum disamakan untuk HTML dan CSV.
+- Parser hanya memperbaiki markup yang dibutuhkan (penutupan implisit, end tag yatim). libxml memperbaiki lebih banyak, sehingga markup yang sangat rusak bisa menghasilkan kursor berbeda.
+- Judul sheet dari `<title>` belum dipakai. Impor berdasarkan nama sheet untuk HTML menggunakan nama kosong.
+- Laravel mengimpor HTML lewat `Sheet::import` dengan reader yang sama, tetapi verifikasi ini membandingkan grid langsung, bukan pipeline impor Laravel lengkap.
+
+Hasil: tes Rust 124 lulus, clippy 0 warning.
